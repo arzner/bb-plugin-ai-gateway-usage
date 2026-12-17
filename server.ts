@@ -1,0 +1,94 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+
+import {
+  OmniRouteUsageAdapter,
+  type FetchLike,
+} from "./src/adapters/omniroute.js";
+import { GatewayAdapterRegistry } from "./src/adapters/registry.js";
+import {
+  definePluginSettings,
+  resolveGatewayConfig,
+  type ResolvedGatewayConfig,
+} from "./src/config.js";
+import { providerUsageV1Contract } from "./src/contract.js";
+import type { LocalDiscoveryOptions } from "./src/security/local-discovery.js";
+import { UsageService } from "./src/usage-service.js";
+
+export interface GatewayUsagePluginDeps {
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+  now?: () => number;
+  cacheTtlMs?: number;
+  refreshMinIntervalMs?: number;
+  discoveryOptions?: LocalDiscoveryOptions;
+}
+
+export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
+  return async function plugin(bb: BbPluginApi): Promise<void> {
+    const settings = definePluginSettings(bb);
+    let currentConfig: ResolvedGatewayConfig = resolveGatewayConfig(
+      await settings.get(),
+      deps.discoveryOptions,
+    );
+
+    const logWarnings = (warnings: readonly string[]) => {
+      for (const warning of warnings) {
+        bb.log.warn(warning);
+      }
+    };
+
+    logWarnings(currentConfig.warnings);
+
+    if (currentConfig.targets.length === 0) {
+      if (currentConfig.missingBaseUrl) {
+        bb.status.needsConfiguration(
+          "OmniRoute virtual key(s) detected, but omnirouteBaseUrl is not configured or discovered. Run `bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com`.",
+        );
+      } else {
+        bb.status.needsConfiguration(
+          "No AI gateway targets configured. Set omnirouteBaseUrl and at least one virtual key with `bb plugin config ai-gateway-usage set ...`, or enable local auto-discovery.",
+        );
+      }
+    }
+
+    const registry = new GatewayAdapterRegistry([
+      new OmniRouteUsageAdapter({
+        fetchImpl: deps.fetchImpl,
+        timeoutMs: deps.timeoutMs,
+      }),
+    ]);
+
+    const service = new UsageService({
+      registry,
+      getConfig: () => currentConfig,
+      now: deps.now,
+      cacheTtlMs: deps.cacheTtlMs,
+      refreshMinIntervalMs: deps.refreshMinIntervalMs,
+    });
+
+    settings.onChange((next) => {
+      currentConfig = resolveGatewayConfig(next, deps.discoveryOptions);
+      logWarnings(currentConfig.warnings);
+      service.clearCache();
+    });
+
+    bb.rpc.register(
+      providerUsageV1Contract,
+      {
+        "provider-usage.v1.listResources": () => service.listResources(),
+        "provider-usage.v1.getResource": (input) => service.getResource(input),
+      },
+      {
+        experimental_discoverable: true,
+        experimental_description:
+          "Read AI gateway subscription windows, quota shares, and virtual-key budgets.",
+      },
+    );
+
+    bb.onDispose(() => {
+      service.dispose();
+    });
+  };
+}
+
+export default createGatewayUsagePlugin();

@@ -1,0 +1,162 @@
+import { z } from "zod";
+
+const omniRouteTokensSchema = z.object({
+  input: z.number().finite().nonnegative().optional(),
+  output: z.number().finite().nonnegative().optional(),
+  cacheRead: z.number().finite().nonnegative().optional(),
+  cacheCreation: z.number().finite().nonnegative().optional(),
+  reasoning: z.number().finite().nonnegative().optional(),
+  total: z.number().finite().nonnegative().optional(),
+});
+
+const omniRoutePeriodUsageSchema = z.object({
+  periodStartAt: z.string().nullable().optional(),
+  resetAt: z.string().nullable().optional(),
+  costUsd: z.number().finite().nonnegative().nullable().optional(),
+  listPriceUsd: z.number().finite().nonnegative().nullable().optional(),
+  requests: z.number().finite().nonnegative().optional(),
+  tokens: omniRouteTokensSchema.optional(),
+});
+
+const omniRouteCostSummarySchema = z.object({
+  period: z.string().optional(),
+  currency: z.string().optional(),
+  usedUsd: z.number().finite().nonnegative().nullable().optional(),
+  limitUsd: z.number().finite().nonnegative().nullable().optional(),
+  remainingUsd: z.number().finite().nullable().optional(),
+  usedPercent: z.number().finite().nonnegative().nullable().optional(),
+  resetAt: z.string().nullable().optional(),
+  listPriceUsd: z.number().finite().nonnegative().nullable().optional(),
+});
+
+export const omniRouteLimitEntrySchema = z.object({
+  source: z.string().optional(),
+  metric: z.string().min(1),
+  window: z.string().min(1),
+  limit: z.number().finite().positive(),
+  used: z.number().finite().nonnegative(),
+  utilization: z.number().finite().nonnegative().optional(),
+  exceeded: z.boolean().optional(),
+  resetAt: z.string().nullable().optional(),
+});
+
+export const omniRouteQuotaEntrySchema = z.object({
+  usedPercentage: z.number().finite().nonnegative(),
+  remainingPercentage: z.number().finite().optional(),
+  resetAt: z.string().nullable().optional(),
+});
+
+export const omniRouteAccountQuotaSchema = z.object({
+  provider: z.string().min(1),
+  connectionId: z.string().optional(),
+  label: z.string().nullable().optional(),
+  available: z.boolean().optional(),
+  reason: z.string().nullable().optional(),
+  stale: z.boolean().optional(),
+  fetchedAt: z.string().nullable().optional(),
+  plan: z.string().nullable().optional(),
+  quotas: z.record(z.string(), omniRouteQuotaEntrySchema).nullable().optional(),
+});
+
+export const omniRouteStatusResponseSchema = z
+  .object({
+    apiKey: z
+      .object({
+        id: z.string().optional(),
+        name: z.string().optional(),
+      })
+      .optional(),
+    usage: z
+      .object({
+        cost: omniRouteCostSummarySchema.optional(),
+        daily: omniRoutePeriodUsageSchema.optional(),
+        weekly: omniRoutePeriodUsageSchema.optional(),
+      })
+      .optional(),
+    limits: z.array(omniRouteLimitEntrySchema).optional(),
+    accountQuotas: z.array(omniRouteAccountQuotaSchema).optional(),
+  })
+  .refine(
+    (value) =>
+      value.apiKey !== undefined ||
+      value.usage !== undefined ||
+      value.limits !== undefined ||
+      value.accountQuotas !== undefined,
+    "Unexpected OmniRoute /v1/me/status payload",
+  );
+
+export type OmniRouteStatusResponse = z.infer<
+  typeof omniRouteStatusResponseSchema
+>;
+export type OmniRouteAccountQuota = z.infer<typeof omniRouteAccountQuotaSchema>;
+export type OmniRouteLimitEntry = z.infer<typeof omniRouteLimitEntrySchema>;
+export type OmniRouteQuotaEntry = z.infer<typeof omniRouteQuotaEntrySchema>;
+
+const omniRouteModelWindowSchema = z.object({
+  id: z.string().optional(),
+  label: z.string().min(1),
+  usedPercent: z.number().finite().nonnegative(),
+  resetAt: z.string().nullable().optional(),
+  window: z.string().optional(),
+  kind: z.string().optional(),
+});
+
+const omniRoutePoolDimensionSchema = z.object({
+  id: z.string().optional(),
+  key: z.string().optional(),
+  name: z.string().optional(),
+  label: z.string().optional(),
+  window: z.string().optional(),
+  unit: z.string().optional(),
+  account: z
+    .object({
+      usedPercent: z.number().finite().nonnegative().optional(),
+      resetAt: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  yourShare: z
+    .object({
+      status: z.string().optional(),
+      fairShare: z.number().finite().nonnegative().nullable().optional(),
+      consumed: z.number().finite().nonnegative().nullable().optional(),
+      remaining: z.number().finite().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+const omniRoutePoolAccountSchema = z.object({
+  connectionId: z.string().optional(),
+  provider: z.string().optional(),
+  label: z.string().nullable().optional(),
+  modelWindows: z
+    .object({
+      windows: z.array(omniRouteModelWindowSchema).optional(),
+    })
+    .nullable()
+    .optional(),
+  dimensions: z.array(omniRoutePoolDimensionSchema).optional(),
+});
+
+const omniRoutePoolSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  weight: z.number().finite().nonnegative().optional(),
+  cap: z
+    .object({
+      unit: z.string(),
+      value: z.number().finite().positive(),
+    })
+    .nullable()
+    .optional(),
+  accounts: z.array(omniRoutePoolAccountSchema).optional(),
+});
+
+export const omniRouteQuotaResponseSchema = z.object({
+  pools: z.array(omniRoutePoolSchema),
+});
+
+export type OmniRouteQuotaResponse = z.infer<
+  typeof omniRouteQuotaResponseSchema
+>;

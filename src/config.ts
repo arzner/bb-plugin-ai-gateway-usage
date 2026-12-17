@@ -1,0 +1,409 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+import type { GatewayKeyTarget } from "./adapters/types.js";
+import {
+  discoverLocalOmniRoute,
+  normalizeGatewayBaseUrl,
+  parseDotenv,
+  readRestrictedLocalFile,
+  type LocalDiscoveryOptions,
+} from "./security/local-discovery.js";
+
+export type SecretKeySettingName =
+  | "omnirouteCodexKey"
+  | "omnirouteClaudeKey"
+  | "omnirouteAntigravityKey";
+
+const extraTargetEntrySchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    adapter: z.enum(["omniroute"]),
+    providerId: z.string().min(1).max(128),
+    gatewayProviderHint: z.string().min(1).max(64).optional(),
+    label: z.string().min(1).max(128),
+    baseUrl: z
+      .string()
+      .min(1)
+      .refine(
+        (value) => normalizeGatewayBaseUrl(value) !== null,
+        "baseUrl must be an http:// or https:// URL without embedded credentials",
+      )
+      .optional(),
+    keySetting: z
+      .enum([
+        "omnirouteCodexKey",
+        "omnirouteClaudeKey",
+        "omnirouteAntigravityKey",
+      ])
+      .optional(),
+    keyFile: z.string().min(1).max(512).optional(),
+    keyEnvVar: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    const hasSetting = entry.keySetting !== undefined;
+    const hasFile = entry.keyFile !== undefined;
+    if (hasSetting === hasFile) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Specify exactly one of keySetting or keyFile",
+      });
+    }
+    if (entry.keyEnvVar !== undefined && !hasFile) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "keyEnvVar can only be used together with keyFile",
+      });
+    }
+  });
+
+export const extraTargetsArraySchema = z
+  .array(extraTargetEntrySchema)
+  .max(32)
+  .superRefine((entries, ctx) => {
+    const seen = new Set<string>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const id = entries[index]!.id;
+      if (seen.has(id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [index, "id"],
+          message: `Duplicate target id "${id}"`,
+        });
+      }
+      seen.add(id);
+    }
+  });
+
+export type ExtraTargetEntry = z.infer<typeof extraTargetEntrySchema>;
+
+export function validateExtraTargetsJson(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return "Additional gateway targets must be valid JSON.";
+  }
+  const result = extraTargetsArraySchema.safeParse(parsed);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    return issue?.message ?? "Invalid additional gateway targets configuration.";
+  }
+  return null;
+}
+
+export const extraTargetsJsonStringSchema = z
+  .string()
+  .max(16_384, "Additional gateway targets JSON must be at most 16384 characters.")
+  .superRefine((value, ctx) => {
+    const error = validateExtraTargetsJson(value);
+    if (error !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: error,
+      });
+    }
+  });
+
+export const baseUrlSettingSchema = z
+  .string()
+  .max(512)
+  .refine(
+    (value) => value.trim() === "" || normalizeGatewayBaseUrl(value) !== null,
+    "Must be an http:// or https:// URL without embedded credentials.",
+  );
+
+export const sourceLabelSettingSchema = z
+  .string()
+  .max(64, "Source label must be at most 64 characters.");
+
+export function definePluginSettings(bb: BbPluginApi) {
+  return bb.settings.define({
+    sourceLabel: {
+      type: "string",
+      label: "Source label",
+      description:
+        "Label shown in the top-right source picker of BB's Provider usage card.",
+      default: "AI Gateway",
+      experimental_schema: sourceLabelSettingSchema,
+    },
+    autoDiscoverLocalOmniRoute: {
+      type: "boolean",
+      label: "Auto-discover local OmniRoute files",
+      description:
+        "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank.",
+      default: true,
+    },
+    omnirouteBaseUrl: {
+      type: "string",
+      label: "OmniRoute base URL",
+      description:
+        "Gateway origin URL, for example https://gateway.example.com. Trailing /v1, /api/v1, or /v1beta suffixes are stripped automatically.",
+      default: "",
+      experimental_schema: baseUrlSettingSchema,
+    },
+    omnirouteCodexKey: {
+      type: "string",
+      label: "OmniRoute Codex virtual key",
+      description:
+        "Key-scoped virtual API key for OpenAI Codex (requires self:usage; grant self:account-quota for upstream windows).",
+      secret: true,
+    },
+    omnirouteClaudeKey: {
+      type: "string",
+      label: "OmniRoute Claude Code virtual key",
+      description:
+        "Key-scoped virtual API key for Anthropic Claude Code (requires self:usage; grant self:account-quota for upstream windows).",
+      secret: true,
+    },
+    omnirouteAntigravityKey: {
+      type: "string",
+      label: "OmniRoute Antigravity virtual key",
+      description:
+        "Key-scoped virtual API key for Google Antigravity ACP (requires self:usage; grant self:account-quota for upstream windows).",
+      secret: true,
+    },
+    extraTargetsJson: {
+      type: "string",
+      label: "Additional gateway targets (JSON)",
+      description:
+        "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here.",
+      experimental_multiline: true,
+      default: "[]",
+      experimental_schema: extraTargetsJsonStringSchema,
+    },
+  });
+}
+
+export interface PluginSettingsSnapshot {
+  sourceLabel: string;
+  autoDiscoverLocalOmniRoute: boolean;
+  omnirouteBaseUrl: string;
+  omnirouteCodexKey?: string;
+  omnirouteClaudeKey?: string;
+  omnirouteAntigravityKey?: string;
+  extraTargetsJson: string;
+}
+
+export interface ResolvedGatewayConfig {
+  sourceLabel: string;
+  targets: GatewayKeyTarget[];
+  missingBaseUrl: boolean;
+  warnings: string[];
+}
+
+function trimNonEmpty(value: string | undefined | null): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readExtraTargetKeyFile(
+  entry: ExtraTargetEntry,
+  options?: LocalDiscoveryOptions,
+): { apiKey: string | null; warning?: string } {
+  const filePath = entry.keyFile;
+  if (!filePath) {
+    return { apiKey: null };
+  }
+  const read = readRestrictedLocalFile(filePath, options);
+  if (!read.ok) {
+    return {
+      apiKey: null,
+      warning: `Skipped target "${entry.id}": keyFile ${read.reason}`,
+    };
+  }
+  if (entry.keyEnvVar) {
+    const envMap = parseDotenv(read.content);
+    const value = trimNonEmpty(envMap[entry.keyEnvVar]);
+    if (!value) {
+      return {
+        apiKey: null,
+        warning: `Skipped target "${entry.id}": keyEnvVar "${entry.keyEnvVar}" was not found in keyFile`,
+      };
+    }
+    return { apiKey: value };
+  }
+  const firstLine = read.content
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("#"));
+  if (!firstLine) {
+    return {
+      apiKey: null,
+      warning: `Skipped target "${entry.id}": keyFile is empty`,
+    };
+  }
+  return { apiKey: firstLine };
+}
+
+export function resolveGatewayConfig(
+  settings: PluginSettingsSnapshot,
+  discoveryOptions?: LocalDiscoveryOptions,
+): ResolvedGatewayConfig {
+  const warnings: string[] = [];
+  const sourceLabel = trimNonEmpty(settings.sourceLabel) ?? "AI Gateway";
+
+  const discovered = settings.autoDiscoverLocalOmniRoute
+    ? discoverLocalOmniRoute(discoveryOptions)
+    : {
+        baseUrl: null,
+        codexKey: null,
+        claudeKey: null,
+        antigravityKey: null,
+        warnings: [],
+      };
+  warnings.push(...discovered.warnings);
+
+  const explicitBaseUrlRaw = trimNonEmpty(settings.omnirouteBaseUrl);
+  let explicitBaseUrl: string | null = null;
+  if (explicitBaseUrlRaw !== null) {
+    explicitBaseUrl = normalizeGatewayBaseUrl(explicitBaseUrlRaw);
+    if (explicitBaseUrl === null) {
+      warnings.push("Ignored invalid omnirouteBaseUrl setting.");
+    }
+  }
+
+  const defaultBaseUrl = explicitBaseUrl ?? discovered.baseUrl ?? null;
+
+  const builtInSpecs: ReadonlyArray<{
+    id: string;
+    providerId: string;
+    gatewayProviderHint: string;
+    label: string;
+    apiKey: string | null;
+  }> = [
+    {
+      id: "omniroute:codex",
+      providerId: "codex",
+      gatewayProviderHint: "codex",
+      label: "Codex (OmniRoute)",
+      apiKey:
+        trimNonEmpty(settings.omnirouteCodexKey) ?? discovered.codexKey ?? null,
+    },
+    {
+      id: "omniroute:claude-code",
+      providerId: "claude-code",
+      gatewayProviderHint: "claude",
+      label: "Claude Code (OmniRoute)",
+      apiKey:
+        trimNonEmpty(settings.omnirouteClaudeKey) ??
+        discovered.claudeKey ??
+        null,
+    },
+    {
+      id: "omniroute:acp-antigravity",
+      providerId: "acp-antigravity",
+      gatewayProviderHint: "agy",
+      label: "Antigravity (OmniRoute)",
+      apiKey:
+        trimNonEmpty(settings.omnirouteAntigravityKey) ??
+        discovered.antigravityKey ??
+        null,
+    },
+  ];
+
+  const targetMap = new Map<string, GatewayKeyTarget>();
+  let anyKeyWithoutBaseUrl = false;
+
+  for (const spec of builtInSpecs) {
+    if (!spec.apiKey) {
+      continue;
+    }
+    if (!defaultBaseUrl) {
+      anyKeyWithoutBaseUrl = true;
+      continue;
+    }
+    targetMap.set(spec.id, {
+      id: spec.id,
+      adapter: "omniroute",
+      providerId: spec.providerId,
+      gatewayProviderHint: spec.gatewayProviderHint,
+      label: spec.label,
+      baseUrl: defaultBaseUrl,
+      apiKey: spec.apiKey,
+    });
+  }
+
+  const rawExtra = settings.extraTargetsJson.trim();
+  if (rawExtra.length > 0 && rawExtra !== "[]") {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawExtra);
+    } catch {
+      warnings.push("Ignored invalid extraTargetsJson: malformed JSON.");
+      parsedJson = null;
+    }
+    if (parsedJson !== null) {
+      const parsed = extraTargetsArraySchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        warnings.push(
+          `Ignored invalid extraTargetsJson: ${parsed.error.issues[0]?.message ?? "schema mismatch"}.`,
+        );
+      } else {
+        for (const entry of parsed.data) {
+          const resolvedBaseUrl = entry.baseUrl
+            ? normalizeGatewayBaseUrl(entry.baseUrl)
+            : defaultBaseUrl;
+          if (!resolvedBaseUrl) {
+            anyKeyWithoutBaseUrl = true;
+            warnings.push(
+              `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
+            );
+            continue;
+          }
+
+          let apiKey: string | null = null;
+          if (entry.keySetting) {
+            apiKey = trimNonEmpty(settings[entry.keySetting]);
+            if (!apiKey) {
+              warnings.push(
+                `Skipped target "${entry.id}": secret setting "${entry.keySetting}" is empty.`,
+              );
+              continue;
+            }
+          } else if (entry.keyFile) {
+            const keyRead = readExtraTargetKeyFile(entry, discoveryOptions);
+            if (keyRead.warning) {
+              warnings.push(keyRead.warning);
+            }
+            apiKey = keyRead.apiKey;
+            if (!apiKey) {
+              continue;
+            }
+          }
+
+          if (!apiKey) {
+            continue;
+          }
+
+          targetMap.set(entry.id, {
+            id: entry.id,
+            adapter: entry.adapter,
+            providerId: entry.providerId,
+            ...(entry.gatewayProviderHint
+              ? { gatewayProviderHint: entry.gatewayProviderHint }
+              : {}),
+            label: entry.label,
+            baseUrl: resolvedBaseUrl,
+            apiKey,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    sourceLabel,
+    targets: Array.from(targetMap.values()),
+    missingBaseUrl: targetMap.size === 0 && anyKeyWithoutBaseUrl,
+    warnings,
+  };
+}
