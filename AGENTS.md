@@ -1,27 +1,67 @@
 # Agent instructions for bb-plugin-ai-gateway-usage
 
-`AI Gateway Usage` (`bb-plugin-ai-gateway-usage`, plugin ID `ai-gateway-usage`) is a BB plugin that publishes AI gateway subscription quota windows, pool shares, and virtual-key budgets/spend directly into BB's built-in **Provider usage** card (`provider-usage.v1`).
-
-Read `README.md` and `docs/ARCHITECTURE.md` before designing or changing code.
+A BB plugin (`AI Gateway Usage`, plugin ID `ai-gateway-usage`) that shows AI
+gateway subscription quota windows, pool shares, and virtual-key spend in BB's
+built-in **Provider usage** card (`provider-usage.v1`). Read `README.md` and
+`docs/ARCHITECTURE.md` for how it works.
 
 ## Language and privacy
 
-- Communicate with the owner (Alex) in Russian, concisely and action-first.
-- Everything committed to this repository MUST be in English: code, comments, tests, commit messages, branch names, pull requests, `README.md`, `PLUGIN_OVERVIEW.md`, and `docs/`.
-- This repository is intended to be public-ready (`arzner/bb-plugin-ai-gateway-usage`). Never commit private/internal hostnames, private IP addresses, real API keys, e-mail addresses, or environment-specific paths. Use neutral examples such as `https://gateway.example.com` and `sk-***`.
+- Everything in the repository and on GitHub is strictly English-only: code,
+  comments, tests, commit messages, branch names, GitHub issues, pull requests,
+  `README.md`, `PLUGIN_OVERVIEW.md`, and `docs/`. Never add `.ru.md` files or
+  bilingual sections.
+- Never commit private/internal hostnames, private IP addresses, real API keys,
+  e-mail addresses, or machine-specific paths. Use neutral examples such as
+  `https://gateway.example.com` and `sk-***`.
+
+## Work items
+
+- Open work lives in GitHub issues of `arzner/bb-plugin-ai-gateway-usage`
+  (`gh issue list`). A thread takes one issue; start by reading it and the
+  issues it links.
+- Something found on the way that is out of scope becomes a new issue, not an
+  extra change in the current pull request.
+- The pull request says `Closes #N`. An issue that needs a person (for example,
+  a repository setting) is never closed by an agent.
 
 ## Git and pull requests
 
-- One task = one feature branch (`feat/...`, `fix/...`) = one pull request once a remote is configured. Never push directly to protected `main` without owner approval.
-- No AI attribution anywhere: no `Co-Authored-By` trailers, no "Generated with ..." lines, and no session links in commits, pull requests, or comments.
-- Never commit `node_modules/`, `dist/`, secrets, or sandbox dotfiles (`.bashrc`, `.profile`, `.zshrc`, `.zprofile`, `.gitconfig`, `.gitmodules`, `.mcp.json`, `.ripgreprc`, `.claude/`, `.idea/`, `.vscode/`). Stage files explicitly by path, never with `git add -A`.
+- One task = one branch = one pull request. Branch names: `feat/…`, `fix/…`,
+  `release/…`. Rename the branch before the first commit.
+- The maintainer squash-merges. Never merge unless the maintainer says so in
+  the thread; never push to `main`.
+- No AI attribution anywhere: no `Co-Authored-By` trailers, no "Generated
+  with …" lines, no session links in commits, pull requests or comments.
+- Never commit `node_modules/`, `dist/` or sandbox dotfiles that may appear in
+  the worktree (`.bashrc`, `.profile`, `.zshrc`, `.zprofile`, `.gitconfig`,
+  `.gitmodules`, `.mcp.json`, `.ripgreprc`, `.claude/`, `.idea/`, `.vscode/`).
+  Stage files by path, not with `git add -A`.
 
 ## Security invariants
 
-- Never require or store gateway admin/master/manage credentials on client BB machines. Every gateway adapter must operate strictly with least-privilege, read-only, or key-scoped self-service credentials.
-- Keep manually configured credentials strictly in BB server-side secret settings (`secret: true`) and validate any optional local key-file readers against symlinks and unsafe permissions (`0600` regular files only).
-- Parse all external HTTP payloads and persisted inputs at the boundary with Zod schemas and explicit timeouts. Never report missing or failed quota measurements as `0%`.
+- Never require or store gateway admin, master, or `manage` credentials on
+  client BB machines. Every gateway adapter operates strictly with
+  least-privilege, read-only, or key-scoped self-service credentials.
+- Keep configured credentials in BB server-side secret settings
+  (`secret: true`) and check any optional local key-file readers with `lstat`
+  (reject symlinks and files permissive beyond `0600`).
+- Parse external HTTP responses and persisted inputs at the boundary with Zod
+  schemas and explicit timeouts. Never report missing or failed quota readings
+  as `0%`.
 
-## Never touch the BB instance you work in
+## Checks
 
-- The BB server running your agent thread listens on port `38886`. Do not install, reload, or mutate plugins on the live port `38886` instance without explicit owner approval; validate via unit tests (`vitest`), `tsc --noEmit`, `bb plugin build`, `bb plugin publish --check`, or an isolated throwaway BB data directory on another port.
+```sh
+npm test && npm run typecheck && npm run build
+bb plugin publish --check
+```
+
+CI (`.github/workflows/ci.yml`) is the gate on every pull request.
+
+## Never touch the bb you work in
+
+The bb that runs this agent listens on port `38886`. Do not install, reload or
+configure the plugin there and do not point tools at it. Validate with unit
+tests, `bb plugin build`, or a throwaway bb instance on a separate port with
+its own data directory.
