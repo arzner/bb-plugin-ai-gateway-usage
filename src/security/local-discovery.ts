@@ -8,6 +8,8 @@ const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 export interface ReadLocalFileOptions {
   /** Require `(mode & 0o077) === 0` (owner-only permissions such as `0600` or `0400`). Defaults to `true`. */
   requireStrictPermissions?: boolean;
+  /** When `requireStrictPermissions` is `false`, reject group- or world-writable files (`(mode & 0o022) !== 0`). */
+  rejectGroupWorldWritable?: boolean;
   /** Expected file owner UID. Defaults to `process.getuid()` on POSIX systems. */
   expectedUid?: number;
   /** Maximum readable file size in bytes. Defaults to 64 KiB. */
@@ -21,10 +23,12 @@ export type LocalFileReadResult =
       reason:
         | "missing"
         | "not_absolute"
+        | "invalid_path"
         | "symlink"
         | "not_regular_file"
         | "uid_mismatch"
         | "permissive_mode"
+        | "toctou_mismatch"
         | "too_large"
         | "io_error";
       message: string;
@@ -110,9 +114,48 @@ function getEffectiveUid(override?: number): number | null {
   return null;
 }
 
+function hasRelativeTraversalSegments(filePath: string): boolean {
+  if (filePath.includes("\0")) {
+    return true;
+  }
+  const rawSegments = filePath.split(/[/\\]/);
+  return rawSegments.some((segment) => segment === "." || segment === "..");
+}
+
+function checkFileMode(
+  filePath: string,
+  mode: number,
+  requireStrictPermissions: boolean,
+  rejectGroupWorldWritable: boolean,
+): { ok: true } | { ok: false; reason: "permissive_mode"; message: string } {
+  if (requireStrictPermissions && (mode & 0o077) !== 0) {
+    const octal = (mode & 0o777).toString(8).padStart(4, "0");
+    return {
+      ok: false,
+      reason: "permissive_mode",
+      message: `Refusing to read ${filePath}: permissions ${octal} are too permissive (expected 0600 or stricter)`,
+    };
+  }
+  if (!requireStrictPermissions && rejectGroupWorldWritable && (mode & 0o022) !== 0) {
+    const octal = (mode & 0o777).toString(8).padStart(4, "0");
+    return {
+      ok: false,
+      reason: "permissive_mode",
+      message: `Refusing to read ${filePath}: permissions ${octal} are group- or world-writable`,
+    };
+  }
+  return { ok: true };
+}
+
 function inspectPathSegmentsForSymlinks(
   absolutePath: string,
-): { ok: true; targetStat: fs.Stats } | { ok: false; reason: "missing" | "symlink" | "not_regular_file" | "io_error"; message: string } {
+):
+  | { ok: true; normalizedPath: string; targetStat: fs.Stats }
+  | {
+      ok: false;
+      reason: "missing" | "symlink" | "not_regular_file" | "permissive_mode" | "io_error";
+      message: string;
+    } {
   const normalized = path.resolve(absolutePath);
   const root = path.parse(normalized).root;
   const remainder = normalized.slice(root.length);
@@ -149,14 +192,23 @@ function inspectPathSegmentsForSymlinks(
     }
 
     const isLast = i === parts.length - 1;
-    if (!isLast && !stat.isDirectory()) {
-      return {
-        ok: false,
-        reason: "not_regular_file",
-        message: `Parent path segment is not a directory: ${current}`,
-      };
-    }
-    if (isLast) {
+    if (!isLast) {
+      if (!stat.isDirectory()) {
+        return {
+          ok: false,
+          reason: "not_regular_file",
+          message: `Parent path segment is not a directory: ${current}`,
+        };
+      }
+      if ((stat.mode & 0o002) !== 0 && (stat.mode & 0o1000) === 0) {
+        const octal = (stat.mode & 0o7777).toString(8).padStart(4, "0");
+        return {
+          ok: false,
+          reason: "permissive_mode",
+          message: `Refusing to read through world-writable directory without sticky bit (${octal}): ${current}`,
+        };
+      }
+    } else {
       if (!stat.isFile()) {
         return {
           ok: false,
@@ -164,7 +216,7 @@ function inspectPathSegmentsForSymlinks(
           message: `Path is not a regular file: ${absolutePath}`,
         };
       }
-      return { ok: true, targetStat: stat };
+      return { ok: true, normalizedPath: normalized, targetStat: stat };
     }
   }
 
@@ -184,6 +236,7 @@ export function readRestrictedLocalFile(
   options: ReadLocalFileOptions = {},
 ): LocalFileReadResult {
   const requireStrictPermissions = options.requireStrictPermissions ?? true;
+  const rejectGroupWorldWritable = options.rejectGroupWorldWritable ?? false;
   const maxBytes = options.maxBytes ?? MAX_LOCAL_FILE_BYTES;
 
   if (!path.isAbsolute(filePath)) {
@@ -191,6 +244,14 @@ export function readRestrictedLocalFile(
       ok: false,
       reason: "not_absolute",
       message: `Local file path must be absolute: ${filePath}`,
+    };
+  }
+
+  if (hasRelativeTraversalSegments(filePath)) {
+    return {
+      ok: false,
+      reason: "invalid_path",
+      message: `Refusing to read path containing relative traversal segments: ${filePath}`,
     };
   }
 
@@ -209,13 +270,14 @@ export function readRestrictedLocalFile(
     };
   }
 
-  if (requireStrictPermissions && (preStat.mode & 0o077) !== 0) {
-    const octal = (preStat.mode & 0o777).toString(8).padStart(4, "0");
-    return {
-      ok: false,
-      reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are too permissive (expected 0600 or stricter)`,
-    };
+  const preModeCheck = checkFileMode(
+    filePath,
+    preStat.mode,
+    requireStrictPermissions,
+    rejectGroupWorldWritable,
+  );
+  if (!preModeCheck.ok) {
+    return preModeCheck;
   }
 
   if (preStat.size > maxBytes) {
@@ -228,7 +290,7 @@ export function readRestrictedLocalFile(
 
   let fd: number | null = null;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
+    fd = fs.openSync(segmentCheck.normalizedPath, fs.constants.O_RDONLY | O_NOFOLLOW);
     const fdStat = fs.fstatSync(fd);
 
     if (!fdStat.isFile()) {
@@ -239,6 +301,37 @@ export function readRestrictedLocalFile(
       };
     }
 
+    if (fdStat.dev !== preStat.dev || fdStat.ino !== preStat.ino) {
+      return {
+        ok: false,
+        reason: "toctou_mismatch",
+        message: `Refusing to read ${filePath}: file identity changed during open`,
+      };
+    }
+
+    if (process.platform === "linux") {
+      try {
+        const fdRealPath = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        if (fdRealPath !== segmentCheck.normalizedPath) {
+          return {
+            ok: false,
+            reason: "toctou_mismatch",
+            message: `Refusing to read ${filePath}: opened file path changed during open`,
+          };
+        }
+      } catch (procError) {
+        const code = (procError as NodeJS.ErrnoException).code;
+        if (
+          code !== "ENOENT" &&
+          code !== "ENOTDIR" &&
+          code !== "EACCES" &&
+          code !== "EPERM"
+        ) {
+          throw procError;
+        }
+      }
+    }
+
     if (expectedUid !== null && fdStat.uid !== expectedUid) {
       return {
         ok: false,
@@ -247,13 +340,14 @@ export function readRestrictedLocalFile(
       };
     }
 
-    if (requireStrictPermissions && (fdStat.mode & 0o077) !== 0) {
-      const octal = (fdStat.mode & 0o777).toString(8).padStart(4, "0");
-      return {
-        ok: false,
-        reason: "permissive_mode",
-        message: `Refusing to read ${filePath}: permissions ${octal} are too permissive (expected 0600 or stricter)`,
-      };
+    const fdModeCheck = checkFileMode(
+      filePath,
+      fdStat.mode,
+      requireStrictPermissions,
+      rejectGroupWorldWritable,
+    );
+    if (!fdModeCheck.ok) {
+      return fdModeCheck;
     }
 
     if (fdStat.size > maxBytes) {
@@ -583,6 +677,7 @@ export function discoverLocalOmniRoute(options: LocalDiscoveryOptions = {}): Dis
     const codexConfigPath = path.join(homeDir, ".codex", "config.toml");
     const codexConfig = readRestrictedLocalFile(codexConfigPath, {
       requireStrictPermissions: false,
+      rejectGroupWorldWritable: true,
       expectedUid,
     });
     if (codexConfig.ok) {

@@ -271,50 +271,61 @@ export function resolveGatewayConfig(
     }
   }
 
-  const defaultBaseUrl = explicitBaseUrl ?? discovered.baseUrl ?? null;
+  const discoveredBaseUrl = discovered.baseUrl ?? null;
+  const defaultBaseUrl = explicitBaseUrl ?? discoveredBaseUrl;
+  const discoveredOriginMismatch =
+    explicitBaseUrl !== null &&
+    discoveredBaseUrl !== null &&
+    explicitBaseUrl !== discoveredBaseUrl;
 
   const builtInSpecs: ReadonlyArray<{
     id: string;
     providerId: string;
     gatewayProviderHint: string;
     label: string;
-    apiKey: string | null;
+    explicitKey: string | null;
+    discoveredKey: string | null;
   }> = [
     {
       id: "omniroute:codex",
       providerId: "codex",
       gatewayProviderHint: "codex",
       label: "Codex (OmniRoute)",
-      apiKey:
-        trimNonEmpty(settings.omnirouteCodexKey) ?? discovered.codexKey ?? null,
+      explicitKey: trimNonEmpty(settings.omnirouteCodexKey),
+      discoveredKey: discovered.codexKey ?? null,
     },
     {
       id: "omniroute:claude-code",
       providerId: "claude-code",
       gatewayProviderHint: "claude",
       label: "Claude Code (OmniRoute)",
-      apiKey:
-        trimNonEmpty(settings.omnirouteClaudeKey) ??
-        discovered.claudeKey ??
-        null,
+      explicitKey: trimNonEmpty(settings.omnirouteClaudeKey),
+      discoveredKey: discovered.claudeKey ?? null,
     },
     {
       id: "omniroute:acp-antigravity",
       providerId: "acp-antigravity",
       gatewayProviderHint: "agy",
       label: "Antigravity (OmniRoute)",
-      apiKey:
-        trimNonEmpty(settings.omnirouteAntigravityKey) ??
-        discovered.antigravityKey ??
-        null,
+      explicitKey: trimNonEmpty(settings.omnirouteAntigravityKey),
+      discoveredKey: discovered.antigravityKey ?? null,
     },
   ];
 
   const targetMap = new Map<string, GatewayKeyTarget>();
   let anyKeyWithoutBaseUrl = false;
+  const skippedMismatchedDiscovered: string[] = [];
 
   for (const spec of builtInSpecs) {
-    if (!spec.apiKey) {
+    let apiKey: string | null = spec.explicitKey;
+    if (!apiKey && spec.discoveredKey) {
+      if (discoveredOriginMismatch) {
+        skippedMismatchedDiscovered.push(spec.id);
+        continue;
+      }
+      apiKey = spec.discoveredKey;
+    }
+    if (!apiKey) {
       continue;
     }
     if (!defaultBaseUrl) {
@@ -328,8 +339,14 @@ export function resolveGatewayConfig(
       gatewayProviderHint: spec.gatewayProviderHint,
       label: spec.label,
       baseUrl: defaultBaseUrl,
-      apiKey: spec.apiKey,
+      apiKey,
     });
+  }
+
+  if (skippedMismatchedDiscovered.length > 0) {
+    warnings.push(
+      `Skipped auto-discovered local OmniRoute key(s) (${skippedMismatchedDiscovered.join(", ")}) because omnirouteBaseUrl points to a different origin than the discovered gateway URL. Configure explicit secret key settings or align omnirouteBaseUrl.`,
+    );
   }
 
   const rawExtra = settings.extraTargetsJson.trim();

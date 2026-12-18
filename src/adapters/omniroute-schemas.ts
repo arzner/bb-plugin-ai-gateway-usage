@@ -29,22 +29,42 @@ const omniRouteCostSummarySchema = z.object({
   listPriceUsd: z.number().finite().nonnegative().nullable().optional(),
 });
 
+const omniRouteLimitScopeSchema = z.object({
+  type: z.string().min(1),
+  value: z.string().nullable().optional(),
+});
+
 export const omniRouteLimitEntrySchema = z.object({
+  id: z.string().min(1).optional(),
   source: z.string().optional(),
   metric: z.string().min(1),
+  tokenMetric: z.string().min(1).optional(),
+  scope: omniRouteLimitScopeSchema.nullable().optional(),
   window: z.string().min(1),
-  limit: z.number().finite().positive(),
+  limit: z.number().finite().nonnegative(),
   used: z.number().finite().nonnegative(),
   utilization: z.number().finite().nonnegative().optional(),
   exceeded: z.boolean().optional(),
   resetAt: z.string().nullable().optional(),
 });
 
-export const omniRouteQuotaEntrySchema = z.object({
-  usedPercentage: z.number().finite().nonnegative(),
-  remainingPercentage: z.number().finite().optional(),
-  resetAt: z.string().nullable().optional(),
-});
+export const omniRouteQuotaEntrySchema = z
+  .object({
+    usedPercentage: z.number().finite().nonnegative().optional(),
+    remainingPercentage: z.number().finite().optional(),
+    used: z.number().finite().nonnegative().optional(),
+    total: z.number().finite().nonnegative().optional(),
+    resetAt: z.string().nullable().optional(),
+  })
+  .refine(
+    (entry) =>
+      typeof entry.usedPercentage === "number" ||
+      typeof entry.remainingPercentage === "number" ||
+      (typeof entry.used === "number" &&
+        typeof entry.total === "number" &&
+        entry.total > 0),
+    "Quota entry must provide usedPercentage, remainingPercentage, or used/total",
+  );
 
 export const omniRouteAccountQuotaSchema = z.object({
   provider: z.string().min(1),
@@ -54,7 +74,10 @@ export const omniRouteAccountQuotaSchema = z.object({
   reason: z.string().nullable().optional(),
   stale: z.boolean().optional(),
   fetchedAt: z.string().nullable().optional(),
-  plan: z.string().nullable().optional(),
+  plan: z
+    .union([z.string(), z.number().finite(), z.boolean()])
+    .nullable()
+    .optional(),
   quotas: z.record(z.string(), omniRouteQuotaEntrySchema).nullable().optional(),
 });
 
@@ -85,6 +108,7 @@ export const omniRouteStatusResponseSchema = z
     "Unexpected OmniRoute /v1/me/status payload",
   );
 
+export type OmniRoutePlanValue = string | number | boolean | null;
 export type OmniRouteStatusResponse = z.infer<
   typeof omniRouteStatusResponseSchema
 >;
@@ -129,6 +153,7 @@ const omniRoutePoolDimensionSchema = z.object({
 const omniRoutePoolAccountSchema = z.object({
   connectionId: z.string().optional(),
   provider: z.string().optional(),
+  slot: z.union([z.number().int().nonnegative(), z.string().min(1)]).optional(),
   label: z.string().nullable().optional(),
   modelWindows: z
     .object({
@@ -141,6 +166,7 @@ const omniRoutePoolAccountSchema = z.object({
 
 const omniRoutePoolSchema = z.object({
   id: z.string().optional(),
+  ref: z.string().optional(),
   name: z.string().optional(),
   weight: z.number().finite().nonnegative().optional(),
   cap: z

@@ -470,6 +470,7 @@ describe("OmniRouteUsageAdapter", () => {
       nowMs: NOW_MS,
     });
     expect(res401.usage.status).toBe("unauthenticated");
+    expect(res401.observedAt).toBeNull();
 
     const adapter403 = new OmniRouteUsageAdapter({
       fetchImpl: async () => new Response("Forbidden", { status: 403 }),
@@ -536,14 +537,19 @@ describe("OmniRouteUsageAdapter", () => {
 
   it("returns actionable error when self:account-quota is missing and no key limits are configured", async () => {
     const adapter = new OmniRouteUsageAdapter({
-      fetchImpl: async () =>
-        jsonResponse({
-          apiKey: { id: "key-1", name: "Limited Key" },
-          usage: {
-            weekly: { listPriceUsd: 3.75 },
-          },
-          limits: [],
-        }),
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "key-1", name: "Limited Key" },
+            usage: {
+              weekly: { listPriceUsd: 3.75 },
+            },
+            limits: [],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
     });
 
     const result = await adapter.collect(makeTarget(), {
@@ -560,8 +566,9 @@ describe("OmniRouteUsageAdapter", () => {
     }
   });
 
-  it("returns error when primaryAccount.available is false instead of 0%", async () => {
-    const adapter = new OmniRouteUsageAdapter({
+  it("sanitizes primaryAccount.available === false reason codes and preserves key budgets when present", async () => {
+    // 1. Unknown freeform reason with sensitive internal details must NOT be echoed
+    const adapterFreeform = new OmniRouteUsageAdapter({
       fetchImpl: async (input) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.endsWith("/v1/me/status")) {
@@ -574,7 +581,278 @@ describe("OmniRouteUsageAdapter", () => {
                 provider: "codex",
                 connectionId: "conn-1",
                 available: false,
-                reason: "Upstream token refresh failed",
+                reason: "dial tcp upstream.example.invalid:443 failed: connection reset by peer",
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const resFreeform = await adapterFreeform.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(resFreeform.usage.status).toBe("error");
+    if (resFreeform.usage.status === "error") {
+      expect(resFreeform.usage.message).toBe(
+        "Upstream subscription quota is temporarily unavailable in OmniRoute.",
+      );
+      expect(resFreeform.usage.message).not.toContain("upstream.example.invalid");
+      expect(resFreeform.usage.message).not.toContain("connection reset");
+    }
+
+    // 2. Known reason code maps to a clean human-readable message
+    const adapterKnown = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "key-1", name: "Codex Key" },
+            limits: [],
+            accountQuotas: [
+              {
+                provider: "codex",
+                connectionId: "conn-1",
+                available: false,
+                reason: "connection_lookup_failed",
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const resKnown = await adapterKnown.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(resKnown.usage.status).toBe("error");
+    if (resKnown.usage.status === "error") {
+      expect(resKnown.usage.message).toBe(
+        "Upstream account connection could not be resolved in OmniRoute.",
+      );
+    }
+
+    // 3. When key budgets exist alongside available: false, preserve budget windows as status: "ok"
+    const adapterWithBudget = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "key-1", name: "Codex Key" },
+            usage: { weekly: { listPriceUsd: 2.0 } },
+            limits: [
+              {
+                source: "budget",
+                metric: "usd",
+                window: "daily",
+                limit: 10,
+                used: 2,
+                resetAt: FUTURE_5H,
+              },
+            ],
+            accountQuotas: [
+              {
+                provider: "codex",
+                connectionId: "conn-1",
+                available: false,
+                reason: "fetch_failed",
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const resBudget = await adapterWithBudget.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(resBudget.usage.status).toBe("ok");
+    if (resBudget.usage.status === "ok") {
+      expect(resBudget.usage.windows).toHaveLength(1);
+      expect(resBudget.usage.windows[0]?.label).toBe("Key 1d");
+      expect(resBudget.usage.windows[0]?.cost).toEqual({
+        usedUsdCents: 200,
+        limitUsdCents: 1000,
+      });
+    }
+  });
+
+  it("keeps timeout and AbortSignal active while reading a stalled response body stream", async () => {
+    let bodyCancelled = false;
+    const makeStalledResponse = () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            bodyCancelled = true;
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+
+    // Timeout during body read
+    const adapterTimeout = new OmniRouteUsageAdapter({
+      timeoutMs: 30,
+      fetchImpl: async () => makeStalledResponse(),
+    });
+    const timedOut = await adapterTimeout.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(timedOut.usage.status).toBe("error");
+    if (timedOut.usage.status === "error") {
+      expect(timedOut.usage.message).toContain("timed out");
+    }
+    expect(bodyCancelled).toBe(true);
+
+    // Caller AbortSignal during body read
+    bodyCancelled = false;
+    const callerController = new AbortController();
+    const adapterAbort = new OmniRouteUsageAdapter({
+      timeoutMs: 5_000,
+      fetchImpl: async () => {
+        setTimeout(() => callerController.abort(new Error("disposed")), 15);
+        return makeStalledResponse();
+      },
+    });
+    await expect(
+      adapterAbort.collect(makeTarget(), {
+        refresh: true,
+        signal: callerController.signal,
+        nowMs: NOW_MS,
+      }),
+    ).rejects.toThrow("disposed");
+    expect(bodyCancelled).toBe(true);
+  });
+
+  it("uses primaryAccount.fetchedAt when stale or earlier than nowMs, and normalizes resetsAt against post-fetch time", async () => {
+    const staleFetchedAt = "2026-12-17T21:45:00.000Z";
+    const almostExpiredReset = "2026-12-17T22:00:05.000Z";
+    let clockMs = NOW_MS;
+
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          // Simulate clock advancing past almostExpiredReset while fetch is in flight
+          clockMs = Date.parse("2026-12-17T22:00:10.000Z");
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                stale: true,
+                fetchedAt: staleFetchedAt,
+                plan: true, // boolean plan must be ignored
+                quotas: {
+                  weekly: {
+                    remainingPercentage: 65, // omitted usedPercentage fallback
+                    resetAt: almostExpiredReset,
+                  },
+                },
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+      now: () => clockMs,
+    });
+
+    expect(result.observedAt).toBe(Date.parse(staleFetchedAt));
+    expect(result.usage.status).toBe("ok");
+    expect(result.usage.planLabel).toBeNull();
+    if (result.usage.status === "ok") {
+      expect(result.usage.windows).toHaveLength(1);
+      expect(result.usage.windows[0]?.usedPercent).toBe(35);
+      expect(result.usage.windows[0]?.resetsAt).toBeNull();
+    }
+  });
+
+  it("handles OmniRoute v3.8.55 limit: 0, directional tokenMetric, scope disambiguation, and numeric plan", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            limits: [
+              {
+                id: "tok-in-1",
+                source: "token_limit",
+                metric: "tokens",
+                tokenMetric: "input",
+                scope: { type: "global", value: null },
+                window: "daily",
+                limit: 0,
+                used: 0,
+                exceeded: true,
+                resetAt: FUTURE_5H,
+              },
+              {
+                id: "tok-out-1",
+                source: "token_limit",
+                metric: "tokens",
+                tokenMetric: "output",
+                scope: { type: "global", value: null },
+                window: "daily",
+                limit: 10000,
+                used: 2500,
+                resetAt: FUTURE_5H,
+              },
+              {
+                id: "tok-model-1",
+                source: "token_limit",
+                metric: "tokens",
+                scope: { type: "model", value: "gpt-5" },
+                window: "daily",
+                limit: 50000,
+                used: 10000,
+                resetAt: FUTURE_5H,
+              },
+              {
+                source: "key_quota",
+                metric: "tokens",
+                scope: { type: "global", value: null },
+                window: "daily",
+                limit: 80000,
+                used: 40000,
+                resetAt: FUTURE_5H,
+              },
+              {
+                source: "key_quota",
+                metric: "tokens",
+                scope: { type: "global", value: null },
+                window: "daily",
+                limit: 90000,
+                used: 45000,
+                resetAt: FUTURE_5H,
+              },
+            ],
+            accountQuotas: [
+              {
+                provider: "codex",
+                plan: 5,
+                quotas: {
+                  weekly: { used: 30, total: 100, resetAt: FUTURE_7D },
+                },
               },
             ],
           });
@@ -589,9 +867,274 @@ describe("OmniRouteUsageAdapter", () => {
       nowMs: NOW_MS,
     });
 
-    expect(result.usage.status).toBe("error");
-    if (result.usage.status === "error") {
-      expect(result.usage.message).toBe("Upstream token refresh failed");
+    expect(result.usage.status).toBe("ok");
+    expect(result.usage.planLabel).toBe("5");
+    if (result.usage.status === "ok") {
+      const limitWindows = result.usage.windows.filter((w) => w.kind === "custom");
+      expect(limitWindows).toHaveLength(5);
+      // Zero-limit exceeded entry has 100% without NaN/Infinity and null cost
+      expect(limitWindows[0]).toMatchObject({
+        id: "limit:tok_in_1",
+        label: "Key 1d in",
+        usedPercent: 100,
+        cost: null,
+      });
+      expect(limitWindows[1]).toMatchObject({
+        id: "limit:tok_out_1",
+        label: "Key 1d out",
+        usedPercent: 25,
+      });
+      expect(limitWindows[2]).toMatchObject({
+        id: "limit:tok_model_1",
+        label: "Key 1d tok gpt-5",
+        usedPercent: 20,
+      });
+      // Every window id and label must be unique
+      const ids = result.usage.windows.map((w) => w.id);
+      const labels = result.usage.windows.map((w) => w.label);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(new Set(labels).size).toBe(labels.length);
+    }
+  });
+
+  it("disambiguates multi-account and multi-pool Quota Share bars without dropping rows", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Claude" },
+            accountQuotas: [
+              {
+                provider: "claude",
+                plan: "default_claude_max_5x",
+                quotas: {
+                  "weekly (7d)": { usedPercentage: 40, resetAt: FUTURE_7D },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/claude")) {
+          return jsonResponse({
+            pools: [
+              {
+                ref: "pool-a",
+                weight: 50,
+                accounts: [
+                  {
+                    slot: 1,
+                    label: "Account 1",
+                    dimensions: [
+                      {
+                        name: "weekly (7d)",
+                        unit: "percent",
+                        account: { resetAt: FUTURE_7D },
+                        yourShare: { status: "ok", fairShare: 50, consumed: 12.5 },
+                      },
+                    ],
+                  },
+                  {
+                    slot: 2,
+                    label: "Account 2",
+                    dimensions: [
+                      {
+                        name: "weekly (7d)",
+                        unit: "percent",
+                        account: { resetAt: FUTURE_7D },
+                        yourShare: { status: "ok", fairShare: 50, consumed: 47.5 },
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                ref: "pool-b",
+                weight: 50,
+                accounts: [
+                  {
+                    slot: 1,
+                    label: "Account 1",
+                    dimensions: [
+                      {
+                        name: "weekly (7d)",
+                        unit: "percent",
+                        account: { resetAt: FUTURE_7D },
+                        yourShare: { status: "ok", fairShare: 50, consumed: 30 },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(
+      makeTarget({
+        id: "omniroute:claude-code",
+        providerId: "claude-code",
+        gatewayProviderHint: "claude",
+      }),
+      {
+        refresh: true,
+        signal: new AbortController().signal,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      const shares = result.usage.windows.filter((w) => w.kind === "custom");
+      expect(shares).toHaveLength(3);
+      expect(shares.map((w) => w.usedPercent)).toEqual([25, 95, 60]);
+      // All IDs and labels must be distinct so React keys do not collide
+      expect(new Set(shares.map((w) => w.id)).size).toBe(3);
+      expect(new Set(shares.map((w) => w.label)).size).toBe(3);
+    }
+  });
+
+  it("maps real Codex Spark/Reserve keys and deduplicates Code Review & Spark against /v1/me/quota/codex", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                plan: "prolite",
+                quotas: {
+                  weekly: { usedPercentage: 20, resetAt: FUTURE_7D },
+                  code_review: { usedPercentage: 5, resetAt: FUTURE_5H },
+                  code_review_weekly: { usedPercentage: 15, resetAt: FUTURE_7D },
+                  gpt_5_3_codex_spark_session: {
+                    usedPercentage: 10,
+                    resetAt: FUTURE_5H,
+                  },
+                  gpt_5_3_codex_spark_weekly: {
+                    usedPercentage: 30,
+                    resetAt: FUTURE_7D,
+                  },
+                  reserve_weekly: { usedPercentage: 45, resetAt: FUTURE_7D },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/codex")) {
+          return jsonResponse({
+            pools: [
+              {
+                weight: 100,
+                accounts: [
+                  {
+                    modelWindows: {
+                      windows: [
+                        {
+                          label: "GPT-5.3 Codex Spark (5h)",
+                          usedPercent: 10,
+                          resetAt: FUTURE_5H,
+                        },
+                        {
+                          label: "Code Review (7d)",
+                          usedPercent: 15,
+                          resetAt: FUTURE_7D,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      // No duplicates from /v1/me/quota/codex
+      expect(result.usage.windows).toHaveLength(6);
+      expect(result.usage.windows.map((w) => w.label)).toEqual([
+        "Weekly limit",
+        "Code Review",
+        "Weekly · Code Review",
+        "Five-hour limit · Spark",
+        "Weekly · Spark",
+        "Weekly · Reserve",
+      ]);
+      expect(
+        new Set(result.usage.windows.map((w) => w.label)).size,
+      ).toBe(result.usage.windows.length);
+    }
+  });
+
+  it("distinguishes /v1/me/quota/{provider} 404 (disabled) from real errors (500/403/timeout)", async () => {
+    // When /v1/me/status yields no windows and /v1/me/quota/codex returns 500, surface the 500 error
+    const adapter500NoWindows = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            limits: [],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/codex")) {
+          return new Response("Internal error", { status: 500 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    const res500 = await adapter500NoWindows.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(res500.usage.status).toBe("error");
+    if (res500.usage.status === "error") {
+      expect(res500.usage.message).toContain("HTTP 500");
+      expect(res500.usage.message).toContain("/v1/me/quota/codex");
+    }
+
+    // When /v1/me/status already yielded windows and /v1/me/quota/codex returns 500, degrade gracefully
+    const adapter500WithWindows = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                quotas: { weekly: { usedPercentage: 22, resetAt: FUTURE_7D } },
+              },
+            ],
+          });
+        }
+        return new Response("Internal error", { status: 500 });
+      },
+    });
+    const resDegraded = await adapter500WithWindows.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(resDegraded.usage.status).toBe("ok");
+    if (resDegraded.usage.status === "ok") {
+      expect(resDegraded.usage.windows).toHaveLength(1);
     }
   });
 });

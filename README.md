@@ -43,13 +43,13 @@ Never store gateway admin, master, or `manage` tokens on client BB machines.
 
 ## Configuration
 
-Configure the plugin via **Settings → Installed plugins → AI Gateway Usage** or the BB CLI:
+Configure secret virtual keys (`omnirouteCodexKey`, `omnirouteClaudeKey`, `omnirouteAntigravityKey`) in the BB UI under **Settings → Installed plugins → AI Gateway Usage** (or via local `0600` runtime files) so credentials are never passed on CLI arguments or saved in shell history.
+
+Non-secret settings can be configured in the UI or via the BB CLI:
 
 ```sh
 bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com
-bb plugin config ai-gateway-usage set omnirouteCodexKey sk-***
-bb plugin config ai-gateway-usage set omnirouteClaudeKey sk-***
-bb plugin config ai-gateway-usage set omnirouteAntigravityKey sk-***
+bb plugin config ai-gateway-usage set sourceLabel "AI Gateway"
 ```
 
 | Setting | Type | Default | Description |

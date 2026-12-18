@@ -37,19 +37,23 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
       }
     };
 
-    logWarnings(currentConfig.warnings);
-
-    if (currentConfig.targets.length === 0) {
-      if (currentConfig.missingBaseUrl) {
+    const reportConfigurationStatus = (config: ResolvedGatewayConfig) => {
+      if (config.targets.length > 0) {
+        return;
+      }
+      if (config.missingBaseUrl) {
         bb.status.needsConfiguration(
           "OmniRoute virtual key(s) detected, but omnirouteBaseUrl is not configured or discovered. Run `bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com`.",
         );
       } else {
         bb.status.needsConfiguration(
-          "No AI gateway targets configured. Set omnirouteBaseUrl and at least one virtual key with `bb plugin config ai-gateway-usage set ...`, or enable local auto-discovery.",
+          "No AI gateway targets configured. Set omnirouteBaseUrl and at least one virtual key in Settings → Installed plugins → AI Gateway Usage, or enable local 0600 auto-discovery.",
         );
       }
-    }
+    };
+
+    logWarnings(currentConfig.warnings);
+    reportConfigurationStatus(currentConfig);
 
     const registry = new GatewayAdapterRegistry([
       new OmniRouteUsageAdapter({
@@ -69,14 +73,16 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
     settings.onChange((next) => {
       currentConfig = resolveGatewayConfig(next, deps.discoveryOptions);
       logWarnings(currentConfig.warnings);
-      service.clearCache();
+      service.invalidateConfiguration();
+      reportConfigurationStatus(currentConfig);
     });
 
     bb.rpc.register(
       providerUsageV1Contract,
       {
         "provider-usage.v1.listResources": () => service.listResources(),
-        "provider-usage.v1.getResource": (input) => service.getResource(input),
+        "provider-usage.v1.getResource": (input, context) =>
+          service.getResource(input, context.experimental_signal),
       },
       {
         experimental_discoverable: true,

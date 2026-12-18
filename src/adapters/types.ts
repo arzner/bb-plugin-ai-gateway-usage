@@ -22,6 +22,8 @@ export interface GatewayCollectOptions {
   readonly refresh: boolean;
   readonly signal: AbortSignal;
   readonly nowMs?: number;
+  /** Optional clock callback evaluated after network I/O finishes for accurate timestamps. */
+  readonly now?: () => number;
   readonly fetchFn?: typeof fetch;
   readonly timeoutMs?: number;
 }

@@ -31,16 +31,16 @@ Inspect or update settings with `bb plugin config ai-gateway-usage`:
 - `omnirouteAntigravityKey` (secret string): OmniRoute virtual key for Google Antigravity ACP (`acp-antigravity`).
 - `extraTargetsJson` (multiline JSON string, default `"[]"`): Optional JSON array of additional targets. Each entry must reference either `keySetting` (one of the secret setting names above) or `keyFile` (absolute path to a `0600` owner-only local file, optionally paired with `keyEnvVar`). Never put raw API keys in `extraTargetsJson`.
 
-Example setup:
+Example non-secret CLI setup:
 
 ```sh
 bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com
-bb plugin config ai-gateway-usage set omnirouteCodexKey sk-***
-bb plugin config ai-gateway-usage set omnirouteClaudeKey sk-***
-bb plugin config ai-gateway-usage set omnirouteAntigravityKey sk-***
+bb plugin config ai-gateway-usage set sourceLabel "AI Gateway"
 ```
 
-Explicit settings always override auto-discovered local files.
+Set secret virtual keys (`omnirouteCodexKey`, `omnirouteClaudeKey`, `omnirouteAntigravityKey`) in **Settings → Installed plugins → AI Gateway Usage** or via local `0600` runtime files rather than passing raw keys on CLI arguments (to avoid shell-history exposure).
+
+Explicit settings override auto-discovered local files. Auto-discovered keys stay bound to their discovered gateway origin and are skipped with a warning if `omnirouteBaseUrl` points to a different origin.
 
 ## OmniRoute least-privilege scopes & reverse proxy
 

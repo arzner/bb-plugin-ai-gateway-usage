@@ -52,21 +52,24 @@ jobs:
               echo "::error::$tag points at a commit that is not on main"
               exit 1
             fi
+            tagged_version=$(git show "$tag:package.json" | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.version ?? '');")
+            if [ "$tagged_version" != "$version" ]; then
+              echo "::error::$tag has package.json version '$tagged_version' instead of '$version'"
+              exit 1
+            fi
             echo "$tag exists"
           else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "$tag" -m "Release $tag"
+            git -c user.name="github-actions[bot]" -c user.email="" tag -a "$tag" -m "Release $tag"
             git push origin "$tag"
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "release $tag exists"
             exit 0
           fi
-          # Notes: the CHANGELOG.md section of this version ("## X.Y.Z (bb A.B.C)").
-          awk -v v="$version" '
+          # Notes: the CHANGELOG.md section of this version ("## X.Y.Z (bb A.B.C)") from the tagged commit.
+          git show "$tag:CHANGELOG.md" | awk -v v="$version" '
             /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) found = 1 }
             found { print }
-          ' CHANGELOG.md > notes.md
+          ' > notes.md
           [ -s notes.md ] || echo "Release $tag" > notes.md
           gh release create "$tag" --title "$tag" --notes-file notes.md --verify-tag
