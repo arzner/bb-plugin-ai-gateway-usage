@@ -905,4 +905,121 @@ describe("AI Gateway Usage plugin server integration", () => {
 
     await reloadedKeyB.harness.lifecycle.dispose();
   });
+
+  it("drains queued KV persistence writes during async dispose so rotated bindings survive immediate reload", async () => {
+    const store = new Map<string, unknown>();
+    let kvSetStartedResolve!: () => void;
+    const kvSetStarted = new Promise<void>((resolve) => {
+      kvSetStartedResolve = resolve;
+    });
+    let releaseKvSet!: () => void;
+    let delayNextSet = false;
+    let setGate = Promise.resolve();
+
+    const delayedKv = {
+      async get<T>(key: string): Promise<T | undefined> {
+        return store.get(key) as T | undefined;
+      },
+      async set(key: string, value: unknown): Promise<void> {
+        if (delayNextSet) {
+          delayNextSet = false;
+          kvSetStartedResolve();
+          await setGate;
+        }
+        store.set(key, structuredClone(value));
+      },
+      async delete(key: string): Promise<void> {
+        store.delete(key);
+      },
+      async list(prefix?: string): Promise<string[]> {
+        return [...store.keys()].filter((k) => !prefix || k.startsWith(prefix));
+      },
+    };
+
+    let activeKey = "sk-key-a";
+    let nowMs = Date.parse("2026-12-17T22:00:00.000Z");
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return okCodexStatus(25, 0.5);
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const registry = new GatewayAdapterRegistry([adapter]);
+    const makeConfig = () => ({
+      sourceLabel: "AI Gateway",
+      targets: [
+        {
+          id: "omniroute:codex",
+          adapter: "omniroute" as const,
+          providerId: "codex",
+          gatewayProviderHint: "codex",
+          label: "Codex (OmniRoute)",
+          baseUrl: "https://gateway.example.com",
+          apiKey: activeKey,
+        },
+      ],
+    });
+
+    const service1 = new UsageService({
+      registry,
+      getConfig: makeConfig,
+      kv: delayedKv,
+      now: () => nowMs,
+    });
+    await service1.init();
+
+    const id1 = service1.listResources().resources[0]!.id;
+    // Rotate key and observe with delayed kv.set
+    activeKey = "sk-key-b";
+    service1.reconcileConfiguration();
+    const id2 = service1.listResources().resources[0]!.id;
+    expect(id2).not.toBe(id1);
+
+    // Queue a delayed KV write via getResource (persisting lastObservedAt) and immediately call dispose()
+    delayNextSet = true;
+    setGate = new Promise<void>((resolve) => {
+      releaseKvSet = resolve;
+    });
+    const tObs = nowMs;
+    const res = await service1.getResource({ resourceId: id2, refresh: false });
+    expect(res.observedAt).toBe(tObs);
+    await kvSetStarted;
+
+    let disposeResolved = false;
+    const disposePromise = service1.dispose().then(() => {
+      disposeResolved = true;
+    });
+    await Promise.resolve();
+    expect(disposeResolved).toBe(false);
+
+    releaseKvSet();
+    await disposePromise;
+    expect(disposeResolved).toBe(true);
+
+    // A fresh UsageService instance on the same KV must see the exact rotated id2 and persisted tObs
+    const service2 = new UsageService({
+      registry: new GatewayAdapterRegistry([
+        new OmniRouteUsageAdapter({
+          fetchImpl: async () => new Response("Bad Gateway", { status: 502 }),
+        }),
+      ]),
+      getConfig: makeConfig,
+      kv: delayedKv,
+      now: () => nowMs + 60_000,
+    });
+    await service2.init();
+
+    expect(service2.listResources().resources[0]!.id).toBe(id2);
+    const failedRes = await service2.getResource({
+      resourceId: id2,
+      refresh: false,
+    });
+    expect(failedRes.usage.status).toBe("error");
+    expect(failedRes.observedAt).toBe(tObs);
+
+    await service2.dispose();
+  });
 });

@@ -277,7 +277,7 @@ export class UsageService {
 
   private schedulePersist(): Promise<void> {
     if (!this.kv || this.disposed) {
-      return Promise.resolve();
+      return this.persistChain;
     }
     const bindingsObj: Record<string, TargetBindingRecord> = Object.create(null);
     for (const [logicalId, record] of this.targetBindings.entries()) {
@@ -296,9 +296,6 @@ export class UsageService {
     const kv = this.kv;
     this.persistChain = this.persistChain
       .then(async () => {
-        if (this.disposed) {
-          return;
-        }
         await kv.set(KV_BINDINGS_KEY, snapshot);
       })
       .catch(() => {
@@ -565,12 +562,13 @@ export class UsageService {
     this.cache.clear();
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true;
     for (const entry of this.inFlight.values()) {
       entry.controller.abort(new Error("Plugin disposed"));
     }
     this.inFlight.clear();
     this.cache.clear();
+    await this.persistChain;
   }
 }

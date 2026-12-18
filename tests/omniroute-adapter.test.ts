@@ -1571,4 +1571,88 @@ describe("OmniRouteUsageAdapter", () => {
       }
     }
   });
+
+  it("preserves both accounts when /status has conn-a (14%) and conn-b (15%) with identical resetsAt and /quota returns slot 2 (15%)", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex Multi-Account Key" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                connectionId: "conn-a",
+                plan: "pro",
+                quotas: {
+                  weekly: { usedPercentage: 20, resetAt: FUTURE_7D },
+                  gpt_5_3_codex_spark_weekly: {
+                    usedPercentage: 14,
+                    resetAt: FUTURE_7D,
+                  },
+                },
+              },
+              {
+                provider: "codex",
+                connectionId: "conn-b",
+                plan: "pro",
+                quotas: {
+                  weekly: { usedPercentage: 22, resetAt: FUTURE_7D },
+                  gpt_5_3_codex_spark_weekly: {
+                    usedPercentage: 15,
+                    resetAt: FUTURE_7D,
+                  },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/codex")) {
+          return jsonResponse({
+            pools: [
+              {
+                ref: "pool-1",
+                weight: 100,
+                accounts: [
+                  {
+                    slot: 2,
+                    label: "Account 2",
+                    modelWindows: {
+                      windows: [
+                        {
+                          label: "GPT-5.3 Codex Spark Weekly (7d)",
+                          usedPercent: 15,
+                          resetAt: FUTURE_7D,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      const sparkWindows = result.usage.windows.filter((w) =>
+        w.model?.startsWith("Spark"),
+      );
+      expect(sparkWindows).toHaveLength(2);
+      expect(sparkWindows.map((w) => w.usedPercent)).toEqual([14, 15]);
+      const normalizedLabels = result.usage.windows.map((w) =>
+        computeBbNormalizedWindowLabel(w),
+      );
+      expect(new Set(normalizedLabels).size).toBe(normalizedLabels.length);
+    }
+  });
 });

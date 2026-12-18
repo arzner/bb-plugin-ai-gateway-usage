@@ -93,9 +93,7 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
       },
     );
 
-    bb.onDispose(() => {
-      service.dispose();
-    });
+    bb.onDispose(() => service.dispose());
   };
 }
 

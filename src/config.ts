@@ -5,7 +5,7 @@ import type { GatewayKeyTarget } from "./adapters/types.js";
 import {
   discoverLocalOmniRoute,
   normalizeGatewayBaseUrl,
-  parseDotenv,
+  parseDotenvDetailed,
   readRestrictedLocalFile,
   type LocalDiscoveryOptions,
 } from "./security/local-discovery.js";
@@ -248,7 +248,14 @@ function readExtraTargetKeyFile(
     };
   }
   if (entry.keyEnvVar) {
-    const envMap = parseDotenv(read.content);
+    const parsedEnv = parseDotenvDetailed(read.content);
+    if (!parsedEnv.ok) {
+      return {
+        apiKey: null,
+        warning: `Skipped target "${entry.id}": keyFile is malformed (${parsedEnv.error})`,
+      };
+    }
+    const envMap = parsedEnv.vars;
     const rawValue = Object.hasOwn(envMap, entry.keyEnvVar)
       ? envMap[entry.keyEnvVar]
       : undefined;
@@ -360,8 +367,17 @@ export function resolveGatewayConfig(
 
   for (const spec of builtInSpecs) {
     if (spec.explicitKey) {
-      const resolvedBaseUrl =
-        explicitBaseUrl ?? spec.discoveredUrlState.baseUrl ?? sharedHostUrl;
+      let resolvedBaseUrl: string | null = explicitBaseUrl;
+      if (resolvedBaseUrl === null) {
+        if (spec.discoveredUrlState.tainted) {
+          anyKeyWithoutBaseUrl = true;
+          warnings.push(
+            `Skipped target "${spec.id}": omnirouteBaseUrl is empty and local URL discovery for ${spec.id} is ambiguous, conflicting, or invalid. Configure omnirouteBaseUrl explicitly.`,
+          );
+          continue;
+        }
+        resolvedBaseUrl = spec.discoveredUrlState.baseUrl ?? null;
+      }
       if (!resolvedBaseUrl) {
         anyKeyWithoutBaseUrl = true;
         continue;

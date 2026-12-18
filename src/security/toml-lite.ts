@@ -1,7 +1,17 @@
+const TABLE_SYMBOL = Symbol("tomlTable");
+const DATETIME_SYMBOL = Symbol("tomlDateTime");
+
+export interface TomlDateTime {
+  readonly [DATETIME_SYMBOL]: true;
+  readonly kind: "offset-datetime" | "local-datetime" | "local-date" | "local-time";
+  readonly raw: string;
+}
+
 export type TomlValue =
   | string
   | number
   | boolean
+  | TomlDateTime
   | TomlValue[]
   | TomlTable;
 
@@ -11,7 +21,13 @@ export type TomlParseResult =
   | { ok: true; value: TomlTable }
   | { ok: false; error: string };
 
-const TABLE_SYMBOL = Symbol("tomlTable");
+type TableState =
+  | "root"
+  | "implicit-header"
+  | "explicit-header"
+  | "dotted-open"
+  | "dotted-closed"
+  | "inline";
 
 interface InternalTable extends TomlTable {
   [TABLE_SYMBOL]: true;
@@ -23,12 +39,31 @@ function createTable(): InternalTable {
   return table;
 }
 
+function createDateTime(
+  kind: TomlDateTime["kind"],
+  raw: string,
+): TomlDateTime {
+  return Object.freeze({
+    [DATETIME_SYMBOL]: true as const,
+    kind,
+    raw,
+  });
+}
+
 export function isTomlTable(value: unknown): value is TomlTable {
   return (
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
     (value as Partial<InternalTable>)[TABLE_SYMBOL] === true
+  );
+}
+
+export function isTomlDateTime(value: unknown): value is TomlDateTime {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Partial<TomlDateTime>)[DATETIME_SYMBOL] === true
   );
 }
 
@@ -56,6 +91,124 @@ function isHexDigit(ch: string): boolean {
   );
 }
 
+function isDisallowedControlChar(code: number): boolean {
+  return (
+    (code >= 0x00 && code <= 0x08) ||
+    code === 0x0b ||
+    code === 0x0c ||
+    (code >= 0x0e && code <= 0x1f) ||
+    code === 0x7f
+  );
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    default:
+      return 0;
+  }
+}
+
+function validateCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12) {
+    return false;
+  }
+  const maxDay = daysInMonth(year, month);
+  return day >= 1 && day <= maxDay;
+}
+
+function validateClockTime(hour: number, minute: number, second: number): boolean {
+  return (
+    hour >= 0 &&
+    hour <= 23 &&
+    minute >= 0 &&
+    minute <= 59 &&
+    second >= 0 &&
+    second <= 59
+  );
+}
+
+function validateTzOffset(offset: string): boolean {
+  if (offset === "Z" || offset === "z") {
+    return true;
+  }
+  const match = /^[+-](\d{2}):(\d{2})$/u.exec(offset);
+  if (!match) {
+    return false;
+  }
+  const hours = Number.parseInt(match[1]!, 10);
+  const minutes = Number.parseInt(match[2]!, 10);
+  return hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59;
+}
+
+function parseDateTimeToken(token: string): TomlDateTime | null {
+  const dateTimeMatch =
+    /^(\d{4})-(\d{2})-(\d{2})(?:([Tt ])(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:\d{2})?)?$/u.exec(
+      token,
+    );
+  if (dateTimeMatch) {
+    const year = Number.parseInt(dateTimeMatch[1]!, 10);
+    const month = Number.parseInt(dateTimeMatch[2]!, 10);
+    const day = Number.parseInt(dateTimeMatch[3]!, 10);
+    if (!validateCalendarDate(year, month, day)) {
+      return null;
+    }
+
+    const sep = dateTimeMatch[4];
+    if (sep === undefined) {
+      return createDateTime("local-date", token);
+    }
+
+    const hour = Number.parseInt(dateTimeMatch[5]!, 10);
+    const minute = Number.parseInt(dateTimeMatch[6]!, 10);
+    const second = Number.parseInt(dateTimeMatch[7]!, 10);
+    if (!validateClockTime(hour, minute, second)) {
+      return null;
+    }
+
+    const offset = dateTimeMatch[9];
+    if (offset !== undefined) {
+      if (!validateTzOffset(offset)) {
+        return null;
+      }
+      return createDateTime("offset-datetime", token);
+    }
+
+    return createDateTime("local-datetime", token);
+  }
+
+  const timeMatch = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/u.exec(token);
+  if (timeMatch) {
+    const hour = Number.parseInt(timeMatch[1]!, 10);
+    const minute = Number.parseInt(timeMatch[2]!, 10);
+    const second = Number.parseInt(timeMatch[3]!, 10);
+    if (!validateClockTime(hour, minute, second)) {
+      return null;
+    }
+    return createDateTime("local-time", token);
+  }
+
+  return null;
+}
+
 class TomlParseError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,15 +220,33 @@ class TomlParser {
   private readonly src: string;
   private pos: number;
   private readonly root: InternalTable = createTable();
-  private readonly explicitTables = new Set<InternalTable>();
-  private readonly closedTables = new Set<InternalTable>();
+  private readonly tableStates = new WeakMap<InternalTable, TableState>();
   private readonly arrayTables = new WeakSet<TomlValue[]>();
   private currentTable: InternalTable;
+  private currentBlockDottedTables: InternalTable[] = [];
 
   constructor(input: string) {
     this.src = input.startsWith("\uFEFF") ? input.slice(1) : input;
     this.pos = 0;
     this.currentTable = this.root;
+    this.tableStates.set(this.root, "root");
+  }
+
+  private getState(table: InternalTable): TableState {
+    return this.tableStates.get(table) ?? "implicit-header";
+  }
+
+  private setState(table: InternalTable, state: TableState): void {
+    this.tableStates.set(table, state);
+  }
+
+  private closeDottedScope(tables: InternalTable[], targetState: "dotted-closed" | "inline"): void {
+    for (const table of tables) {
+      if (this.getState(table) === "dotted-open") {
+        this.setState(table, targetState);
+      }
+    }
+    tables.length = 0;
   }
 
   parse(): TomlTable {
@@ -87,9 +258,10 @@ class TomlParser {
 
       const ch = this.src[this.pos]!;
       if (ch === "[") {
+        this.closeDottedScope(this.currentBlockDottedTables, "dotted-closed");
         this.parseTableHeader();
       } else {
-        this.parseKeyValue(this.currentTable, false);
+        this.parseKeyValue(this.currentTable, this.currentBlockDottedTables, false);
       }
 
       this.skipWs();
@@ -107,6 +279,7 @@ class TomlParser {
       }
     }
 
+    this.closeDottedScope(this.currentBlockDottedTables, "dotted-closed");
     return this.root;
   }
 
@@ -127,8 +300,20 @@ class TomlParser {
     this.pos += 1;
     while (this.pos < this.src.length) {
       const ch = this.src[this.pos]!;
-      if (ch === "\n" || ch === "\r") {
+      if (ch === "\n") {
         break;
+      }
+      if (ch === "\r") {
+        if (this.peek(1) === "\n") {
+          break;
+        }
+        throw new TomlParseError(`Bare CR not allowed in comment at offset ${this.pos}`);
+      }
+      const code = ch.charCodeAt(0);
+      if (isDisallowedControlChar(code)) {
+        throw new TomlParseError(
+          `Disallowed control character U+${code.toString(16).padStart(4, "0")} in comment at offset ${this.pos}`,
+        );
       }
       this.pos += 1;
     }
@@ -193,12 +378,13 @@ class TomlParser {
     }
   }
 
-  private resolveStandardTableHeader(keyPath: readonly string[]): InternalTable {
+  private traverseHeaderPrefix(keyPath: readonly string[]): InternalTable {
     let container = this.root;
     for (let i = 0; i < keyPath.length - 1; i += 1) {
       const seg = keyPath[i]!;
       if (!Object.hasOwn(container, seg)) {
         const next = createTable();
+        this.setState(next, "implicit-header");
         container[seg] = next;
         container = next;
       } else {
@@ -210,21 +396,27 @@ class TomlParser {
           }
           container = last as InternalTable;
         } else if (isTomlTable(existing)) {
-          if (this.closedTables.has(existing as InternalTable)) {
-            throw new TomlParseError(`Cannot reopen inline table "${seg}"`);
+          const existingTable = existing as InternalTable;
+          if (this.getState(existingTable) === "inline") {
+            throw new TomlParseError(`Cannot extend inline table "${seg}"`);
           }
-          container = existing as InternalTable;
+          container = existingTable;
         } else {
           throw new TomlParseError(`Cannot redefine non-table key "${seg}" as table`);
         }
       }
     }
+    return container;
+  }
 
+  private resolveStandardTableHeader(keyPath: readonly string[]): InternalTable {
+    const container = this.traverseHeaderPrefix(keyPath);
     const leaf = keyPath[keyPath.length - 1]!;
+
     if (!Object.hasOwn(container, leaf)) {
       const table = createTable();
+      this.setState(table, "explicit-header");
       container[leaf] = table;
-      this.explicitTables.add(table);
       return table;
     }
 
@@ -233,44 +425,20 @@ class TomlParser {
       throw new TomlParseError(`Cannot redefine key "${leaf}" as table`);
     }
     const existingTable = existing as InternalTable;
-    if (
-      this.explicitTables.has(existingTable) ||
-      this.closedTables.has(existingTable)
-    ) {
-      throw new TomlParseError(`Duplicate table header for "${keyPath.join(".")}"`);
+    const state = this.getState(existingTable);
+    if (state !== "implicit-header") {
+      throw new TomlParseError(
+        `Cannot redefine or reopen table "${keyPath.join(".")}"`,
+      );
     }
-    this.explicitTables.add(existingTable);
+    this.setState(existingTable, "explicit-header");
     return existingTable;
   }
 
   private resolveArrayTableHeader(keyPath: readonly string[]): InternalTable {
-    let container = this.root;
-    for (let i = 0; i < keyPath.length - 1; i += 1) {
-      const seg = keyPath[i]!;
-      if (!Object.hasOwn(container, seg)) {
-        const next = createTable();
-        container[seg] = next;
-        container = next;
-      } else {
-        const existing = container[seg]!;
-        if (Array.isArray(existing) && this.arrayTables.has(existing)) {
-          const last = existing[existing.length - 1];
-          if (!isTomlTable(last)) {
-            throw new TomlParseError(`Invalid array-of-tables entry for "${seg}"`);
-          }
-          container = last as InternalTable;
-        } else if (isTomlTable(existing)) {
-          if (this.closedTables.has(existing as InternalTable)) {
-            throw new TomlParseError(`Cannot extend inline table "${seg}"`);
-          }
-          container = existing as InternalTable;
-        } else {
-          throw new TomlParseError(`Cannot redefine non-table key "${seg}"`);
-        }
-      }
-    }
-
+    const container = this.traverseHeaderPrefix(keyPath);
     const leaf = keyPath[keyPath.length - 1]!;
+
     let arr: TomlValue[];
     if (!Object.hasOwn(container, leaf)) {
       arr = [];
@@ -279,12 +447,15 @@ class TomlParser {
     } else {
       const existing = container[leaf]!;
       if (!Array.isArray(existing) || !this.arrayTables.has(existing)) {
-        throw new TomlParseError(`Cannot redefine key "${leaf}" as array of tables`);
+        throw new TomlParseError(
+          `Cannot redefine key "${leaf}" as array of tables`,
+        );
       }
       arr = existing;
     }
 
     const element = createTable();
+    this.setState(element, "explicit-header");
     arr.push(element);
     return element;
   }
@@ -308,13 +479,17 @@ class TomlParser {
     const ch = this.peek();
     if (ch === '"') {
       if (this.src.startsWith('"""', this.pos)) {
-        throw new TomlParseError(`Multi-line string is not allowed as key at offset ${this.pos}`);
+        throw new TomlParseError(
+          `Multi-line string is not allowed as key at offset ${this.pos}`,
+        );
       }
       return this.parseBasicString();
     }
     if (ch === "'") {
       if (this.src.startsWith("'''", this.pos)) {
-        throw new TomlParseError(`Multi-line string is not allowed as key at offset ${this.pos}`);
+        throw new TomlParseError(
+          `Multi-line string is not allowed as key at offset ${this.pos}`,
+        );
       }
       return this.parseLiteralString();
     }
@@ -328,7 +503,11 @@ class TomlParser {
     return this.src.slice(start, this.pos);
   }
 
-  private parseKeyValue(target: InternalTable, insideInlineTable: boolean): void {
+  private parseKeyValue(
+    target: InternalTable,
+    scopeDottedTables: InternalTable[],
+    insideInlineTable: boolean,
+  ): void {
     const keyPath = this.parseKeyPath();
     this.skipWs();
     if (this.peek() !== "=") {
@@ -343,10 +522,9 @@ class TomlParser {
       const seg = keyPath[i]!;
       if (!Object.hasOwn(container, seg)) {
         const next = createTable();
+        this.setState(next, "dotted-open");
+        scopeDottedTables.push(next);
         container[seg] = next;
-        if (insideInlineTable) {
-          this.closedTables.add(next);
-        }
         container = next;
       } else {
         const existing = container[seg]!;
@@ -354,10 +532,21 @@ class TomlParser {
           throw new TomlParseError(`Cannot traverse through non-table key "${seg}"`);
         }
         const existingTable = existing as InternalTable;
-        if (this.closedTables.has(existingTable) && !insideInlineTable) {
-          throw new TomlParseError(`Cannot mutate inline table "${seg}"`);
+        const state = this.getState(existingTable);
+        if (state === "dotted-open") {
+          container = existingTable;
+        } else if (!insideInlineTable && state === "implicit-header") {
+          // Dotted key traversing an implicit super-table created by a deeper
+          // `[a.b.c]` header is valid in TOML v1.0, and binds `b` as dotted-open
+          // for this block so a later `[a.b]` header cannot reopen it.
+          this.setState(existingTable, "dotted-open");
+          scopeDottedTables.push(existingTable);
+          container = existingTable;
+        } else {
+          throw new TomlParseError(
+            `Cannot traverse or mutate closed table "${seg}" via dotted key`,
+          );
         }
-        container = existingTable;
       }
     }
 
@@ -371,7 +560,7 @@ class TomlParser {
   private parseValue(): TomlValue {
     const ch = this.peek();
     if (ch === "") {
-      throw new TomlParseError(`Unexpected end of input while parsing value`);
+      throw new TomlParseError("Unexpected end of input while parsing value");
     }
     if (this.src.startsWith('"""', this.pos)) {
       return this.parseMultilineBasicString();
@@ -410,6 +599,12 @@ class TomlParser {
         this.pos += 1;
         out += this.parseEscapeSequence();
         continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (isDisallowedControlChar(code)) {
+        throw new TomlParseError(
+          `Disallowed control character U+${code.toString(16).padStart(4, "0")} in basic string at offset ${this.pos}`,
+        );
       }
       out += ch;
       this.pos += 1;
@@ -458,8 +653,16 @@ class TomlParser {
           this.pos = lookahead;
           while (this.pos < this.src.length) {
             const c = this.src[this.pos]!;
-            if (isWs(c) || c === "\n" || c === "\r") {
+            if (isWs(c) || c === "\n") {
               this.pos += 1;
+            } else if (c === "\r") {
+              if (this.peek(1) === "\n") {
+                this.pos += 2;
+              } else {
+                throw new TomlParseError(
+                  `Bare CR not allowed in multiline basic string at offset ${this.pos}`,
+                );
+              }
             } else {
               break;
             }
@@ -468,6 +671,24 @@ class TomlParser {
         }
         out += this.parseEscapeSequence();
         continue;
+      }
+
+      if (ch === "\r") {
+        if (this.peek(1) !== "\n") {
+          throw new TomlParseError(
+            `Bare CR not allowed in multiline basic string at offset ${this.pos}`,
+          );
+        }
+        out += "\r\n";
+        this.pos += 2;
+        continue;
+      }
+
+      const code = ch.charCodeAt(0);
+      if (ch !== "\n" && isDisallowedControlChar(code)) {
+        throw new TomlParseError(
+          `Disallowed control character U+${code.toString(16).padStart(4, "0")} in multiline basic string at offset ${this.pos}`,
+        );
       }
 
       out += ch;
@@ -538,6 +759,12 @@ class TomlParser {
       if (ch === "\n" || ch === "\r") {
         throw new TomlParseError(`Unclosed literal string at offset ${this.pos}`);
       }
+      const code = ch.charCodeAt(0);
+      if (isDisallowedControlChar(code)) {
+        throw new TomlParseError(
+          `Disallowed control character U+${code.toString(16).padStart(4, "0")} in literal string at offset ${this.pos}`,
+        );
+      }
       this.pos += 1;
     }
     throw new TomlParseError("Unclosed literal string at end of input");
@@ -567,7 +794,25 @@ class TomlParser {
           `Too many consecutive quotes in multiline literal string at offset ${this.pos}`,
         );
       }
-      out += this.src[this.pos]!;
+
+      const ch = this.src[this.pos]!;
+      if (ch === "\r") {
+        if (this.peek(1) !== "\n") {
+          throw new TomlParseError(
+            `Bare CR not allowed in multiline literal string at offset ${this.pos}`,
+          );
+        }
+        out += "\r\n";
+        this.pos += 2;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch !== "\n" && isDisallowedControlChar(code)) {
+        throw new TomlParseError(
+          `Disallowed control character U+${code.toString(16).padStart(4, "0")} in multiline literal string at offset ${this.pos}`,
+        );
+      }
+      out += ch;
       this.pos += 1;
     }
     throw new TomlParseError("Unclosed multiline literal string at end of input");
@@ -604,7 +849,8 @@ class TomlParser {
   private parseInlineTable(): InternalTable {
     this.pos += 1; // consume '{'
     const table = createTable();
-    this.closedTables.add(table);
+    this.setState(table, "inline");
+    const inlineDottedTables: InternalTable[] = [];
 
     this.skipWs();
     if (this.peek() === "}") {
@@ -622,7 +868,7 @@ class TomlParser {
           `Newlines are not allowed inside inline tables at offset ${this.pos}`,
         );
       }
-      this.parseKeyValue(table, true);
+      this.parseKeyValue(table, inlineDottedTables, true);
       this.skipWs();
       if (this.peek() === ",") {
         this.pos += 1;
@@ -636,6 +882,7 @@ class TomlParser {
       }
       if (this.peek() === "}") {
         this.pos += 1;
+        this.closeDottedScope(inlineDottedTables, "inline");
         return table;
       }
       throw new TomlParseError(
@@ -644,9 +891,9 @@ class TomlParser {
     }
   }
 
-  private parsePrimitive(): string | number | boolean {
+  private parsePrimitive(): number | boolean | TomlDateTime {
     const start = this.pos;
-    // Handle RFC 3339 date-time with a space separator (e.g. "2026-01-01 12:00:00Z").
+    // Handle RFC 3339 date-time with a single space separator (e.g. "2026-01-01 12:00:00Z").
     while (this.pos < this.src.length) {
       const ch = this.src[this.pos]!;
       if (
@@ -662,6 +909,7 @@ class TomlParser {
       if (isWs(ch)) {
         const soFar = this.src.slice(start, this.pos);
         if (
+          ch === " " &&
           /^\d{4}-\d{2}-\d{2}$/u.test(soFar) &&
           /^\d{2}:\d{2}:\d{2}/u.test(this.src.slice(this.pos + 1))
         ) {
@@ -719,14 +967,9 @@ class TomlParser {
       return Number(token.replace(/_/gu, ""));
     }
 
-    // RFC 3339 date / time / date-time (represented as raw string if valid)
-    if (
-      /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$/u.test(
-        token,
-      ) ||
-      /^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/u.test(token)
-    ) {
-      return token;
+    const dateTime = parseDateTimeToken(token);
+    if (dateTime !== null) {
+      return dateTime;
     }
 
     throw new TomlParseError(`Invalid TOML value "${token}" at offset ${start}`);

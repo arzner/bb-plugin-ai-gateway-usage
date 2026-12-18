@@ -892,6 +892,7 @@ interface RawModelWindowCandidate {
   poolIndex: number;
   poolTag: string;
   accountSlot: string | number;
+  connectionId: string | null;
   rawIdOrLabel: string;
   kind: UsageWindowKind;
   baseModel: string;
@@ -928,6 +929,7 @@ function extractQuotaEnrichmentWindows(
   existingWindows: UsageWindow[],
   nowMs: number,
   matchingStatusAccountCount: number,
+  primaryConnectionId: string | null,
 ): UsageWindow[] {
   const added: UsageWindow[] = [];
   const existingIds = new Set(existingWindows.map((window) => window.id));
@@ -952,6 +954,7 @@ function extractQuotaEnrichmentWindows(
     for (let accountIndex = 0; accountIndex < accounts.length; accountIndex += 1) {
       const account = accounts[accountIndex]!;
       const accountSlot = account.slot ?? accountIndex + 1;
+      const accountConnectionId = account.connectionId?.trim() || null;
 
       // Coalesce modelWindow aliases within the same (poolIndex, accountSlot).
       const perAccountModelMap = new Map<string, RawModelWindowCandidate>();
@@ -977,6 +980,7 @@ function extractQuotaEnrichmentWindows(
             poolIndex,
             poolTag,
             accountSlot,
+            connectionId: accountConnectionId,
             rawIdOrLabel,
             kind,
             baseModel,
@@ -1034,9 +1038,11 @@ function extractQuotaEnrichmentWindows(
   }
 
   // Only suppress a /v1/me/quota candidate as a duplicate of /v1/me/status's
-  // primaryAccount window when identity is unambiguous: either the key only has
-  // one upstream account across both endpoints, OR the measurement itself matches
-  // the primary account's reading (within 1% and identical resetsAt).
+  // primaryAccount window when account identity is proven:
+  // 1. Both sides carry a non-empty connectionId and they are equal; OR
+  // 2. Neither side contradicts identity (at least one connectionId is absent)
+  //    AND there is at most one upstream account across both endpoints.
+  // In all multi-account cases without matching connectionId, preserve both windows.
   const isSingleUpstreamAccount =
     matchingStatusAccountCount <= 1 && totalQuotaAccounts <= 1;
   const suppressedIndices = new Set<number>();
@@ -1051,21 +1057,16 @@ function extractQuotaEnrichmentWindows(
       if (!modelCandidateMatchesExisting(candidate, existing)) {
         continue;
       }
-      const measurementMatches =
-        Math.abs(candidate.usedPercent - existing.usedPercent) <= 1 &&
-        candidate.resetsAt === existing.resetsAt;
-      if (!isSingleUpstreamAccount && !measurementMatches) {
+      const bothHaveConnectionId =
+        primaryConnectionId !== null && candidate.connectionId !== null;
+      const sameConnectionId =
+        bothHaveConnectionId && candidate.connectionId === primaryConnectionId;
+      const identityProven =
+        sameConnectionId || (!bothHaveConnectionId && isSingleUpstreamAccount);
+      if (!identityProven) {
         continue;
       }
-      let score = 1;
-      if (candidate.usedPercent === existing.usedPercent) {
-        score += 3;
-      } else if (Math.abs(candidate.usedPercent - existing.usedPercent) <= 1) {
-        score += 2;
-      }
-      if (candidate.resetsAt === existing.resetsAt) {
-        score += 2;
-      }
+      const score = sameConnectionId ? 2 : 1;
       if (score > bestScore) {
         bestScore = score;
         bestIndex = i;
@@ -1804,12 +1805,14 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     const windows: UsageWindow[] = [...accountWindows];
 
     if (quotaEnrichment.kind === "ok") {
+      const primaryConnectionId = primaryAccount?.connectionId?.trim() || null;
       windows.push(
         ...extractQuotaEnrichmentWindows(
           quotaEnrichment.data,
           windows,
           completedNowMs,
           matchingStatusAccountCount,
+          primaryConnectionId,
         ),
       );
     }

@@ -8,8 +8,10 @@ import {
   parseCodexConfigBaseUrl,
   parseCodexConfigBaseUrlDetailed,
   parseDotenv,
+  parseDotenvDetailed,
   readRestrictedLocalFile,
 } from "../src/security/local-discovery.js";
+import { parseToml } from "../src/security/toml-lite.js";
 import {
   extraTargetsJsonStringSchema,
   resolveGatewayConfig,
@@ -1073,15 +1075,242 @@ describe("configuration resolution & extraTargetsJson validation", () => {
       expect(extraTargetsJsonStringSchema.safeParse(payload).success).toBe(false);
     }
 
-    // parseDotenv ignores prototype pollution keys
-    const envParsed = parseDotenv(
-      ["__proto__=polluted", "constructor=bad", "OMNIROUTE_API_KEY=sk-safe"].join(
+    // parseDotenvDetailed fails closed on prototype pollution keys; parseDotenv returns an empty null-prototype object
+    const protoContent = [
+      "__proto__=polluted",
+      "constructor=bad",
+      "OMNIROUTE_API_KEY=sk-safe",
+    ].join("\n");
+    expect(parseDotenvDetailed(protoContent).ok).toBe(false);
+    const envParsed = parseDotenv(protoContent);
+    expect(Object.getPrototypeOf(envParsed)).toBeNull();
+    expect(Object.hasOwn(envParsed, "__proto__")).toBe(false);
+    expect(Object.hasOwn(envParsed, "constructor")).toBe(false);
+    expect(envParsed.OMNIROUTE_API_KEY).toBeUndefined();
+
+    const cleanEnv = parseDotenv("OMNIROUTE_API_KEY=sk-safe\n");
+    expect(Object.getPrototypeOf(cleanEnv)).toBeNull();
+    expect(cleanEnv.OMNIROUTE_API_KEY).toBe("sk-safe");
+  });
+
+  it("fails closed on malformed .env lines in omniroute-runtime.env and extraTargetsJson keyFile", () => {
+    // Unit-level parseDotenvDetailed checks
+    expect(parseDotenvDetailed("ANTHROPIC_BASE_URL https://a.example.com").ok).toBe(
+      false,
+    );
+    expect(parseDotenvDetailed('ANTHROPIC_BASE_URL="https://unclosed.example.com').ok).toBe(
+      false,
+    );
+    expect(parseDotenvDetailed('ANTHROPIC_BASE_URL="https://ok.example.com" trailing').ok).toBe(
+      false,
+    );
+    expect(parseDotenvDetailed("ANTHROPIC_BASE_URL=https://a.example.com\"stray").ok).toBe(
+      false,
+    );
+    expect(parseDotenvDetailed("__proto__=polluted").ok).toBe(false);
+    expect(parseDotenvDetailed('export KEY_OK="value" # valid comment').ok).toBe(true);
+
+    // End-to-end discovery: malformed 0600 omniroute-runtime.env must block omniroute-claude.key
+    // from falling back to ~/.codex/config.toml's URL
+    const homeDir = makeTempDir("fake-home-bad-env-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "OMNIROUTE_API_KEY=sk-codex-ok",
+        "ANTHROPIC_BASE_URL https://missing-equals.example.com",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    const claudeKeyFile = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKeyFile, "sk-claude-0600\n");
+    fs.chmodSync(claudeKeyFile, 0o600);
+
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(codexToml, 'base_url = "https://codex-gw.example.com/v1"\n');
+    fs.chmodSync(codexToml, 0o644);
+
+    const resolved = resolveGatewayConfig(baseSettings(), { homeDir });
+    expect(resolved.targets).toHaveLength(0);
+    expect(
+      resolved.warnings.some((w) => w.includes("omniroute-runtime.env")),
+    ).toBe(true);
+
+    // Extra target referencing a malformed dotenv file via keyEnvVar must be skipped with warning
+    const resolvedExtra = resolveGatewayConfig(
+      baseSettings({
+        autoDiscoverLocalOmniRoute: false,
+        omnirouteBaseUrl: "https://gateway.example.com",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "omniroute:extra-bad-env",
+            adapter: "omniroute",
+            providerId: "codex",
+            label: "Extra Bad Env",
+            keyFile: envFile,
+            keyEnvVar: "OMNIROUTE_API_KEY",
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(resolvedExtra.targets).toHaveLength(0);
+    expect(
+      resolvedExtra.warnings.some((w) => w.includes("omniroute:extra-bad-env")),
+    ).toBe(true);
+  });
+
+  it("enforces strict TOML v1.0 date validation, typed datetimes, control chars, and table state machine", () => {
+    // Impossible calendar dates & bad clock seconds fail
+    expect(parseToml("d = 2026-02-30\n").ok).toBe(false);
+    expect(parseToml("d = 1900-02-29\n").ok).toBe(false);
+    expect(parseToml("d = 2000-02-29\n").ok).toBe(true);
+    expect(parseToml("t = 12:00:60\n").ok).toBe(false);
+    expect(parseToml("dt = 2026-01-01 12:00:00Z\n").ok).toBe(true);
+    expect(parseToml("dt = 2026-01-01\t12:00:00Z\n").ok).toBe(false);
+
+    // Valid TOML date is NOT a string, so model_provider = 2026-01-01 fails closed as non-string
+    const dateAsProvider = parseCodexConfigBaseUrlDetailed(
+      "model_provider = 2026-01-01\n",
+    );
+    expect(dateAsProvider.invalid).toBe(true);
+    expect(dateAsProvider.baseUrl).toBeUndefined();
+
+    // Dotted key tables cannot be reopened as [header] leaf or parent
+    expect(
+      parseToml('model_providers.work.name = "x"\n[model_providers.work]\nbase_url = "https://a.example.com"\n').ok,
+    ).toBe(false);
+    expect(
+      parseToml('model_providers.work.name = "x"\n[model_providers]\nx = 1\n').ok,
+    ).toBe(false);
+
+    // Explicit subtable cannot be mutated via dotted keys from parent table
+    expect(parseToml("[a.b]\nx = 1\n[a]\nb.c = 2\n").ok).toBe(false);
+
+    // Valid TOML v1.0 cases: dotted table followed by deeper subtable, and implicit header reopened once
+    expect(parseToml("a.b.c = 1\n[a.b.d]\nx = 2\n").ok).toBe(true);
+    expect(parseToml("[a.b.c]\nx = 1\n[a]\nb.d = 2\n").ok).toBe(true);
+
+    // Inline tables cannot be extended by subtables or mutated by dotted keys
+    expect(parseToml("a = { b = 1 }\n[a.c]\nx = 2\n").ok).toBe(false);
+    expect(parseToml("a = { b = { c = 1 }, b.d = 2 }\n").ok).toBe(false);
+    expect(parseToml("a = { b.c = 1, b.d = 2 }\n").ok).toBe(true);
+
+    // Control characters rejected in comments and strings
+    expect(parseToml("a = 1 # bad\x07comment\n").ok).toBe(false);
+    expect(parseToml("a = 'bad\x07literal'\n").ok).toBe(false);
+  });
+
+  it("preserves exact model_provider keys without trimming and honors top-level openai_base_url", () => {
+    // Exact key lookup: " work " vs "work" are distinct TOML keys
+    const spacedProviderToml = [
+      'model_provider = " work "',
+      '[model_providers." work "]',
+      'base_url = "https://spaced.example.com/v1"',
+      "[model_providers.work]",
+      'base_url = "https://trimmed.example.com/v1"',
+    ].join("\n");
+    expect(parseCodexConfigBaseUrlDetailed(spacedProviderToml)).toEqual({
+      baseUrl: "https://spaced.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // If " work " table is absent while [model_providers.work] exists, do NOT fall back to "work"
+    const missingSpacedToml = [
+      'model_provider = " work "',
+      "[model_providers.work]",
+      'base_url = "https://trimmed.example.com/v1"',
+    ].join("\n");
+    expect(parseCodexConfigBaseUrlDetailed(missingSpacedToml)).toEqual({
+      baseUrl: undefined,
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Top-level openai_base_url honored when model_provider is omitted or "openai"
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        'openai_base_url = "https://codex-openai.example.com/v1"\n',
+      ),
+    ).toEqual({
+      baseUrl: "https://codex-openai.example.com",
+      invalid: false,
+      hasExplicitModelProvider: false,
+    });
+
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'model_provider = "openai"',
+          'openai_base_url = "https://codex-openai.example.com/v1"',
+        ].join("\n"),
+      ),
+    ).toEqual({
+      baseUrl: "https://codex-openai.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Conflicting top-level base_url and openai_base_url fail closed
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'base_url = "https://a.example.com/v1"',
+          'openai_base_url = "https://b.example.com/v1"',
+        ].join("\n"),
+      ).invalid,
+    ).toBe(true);
+  });
+
+  it("does not route explicit omnirouteCodexKey to GOOGLE_GEMINI_BASE_URL when omnirouteBaseUrl is blank and Codex config is tainted", () => {
+    const homeDir = makeTempDir("fake-home-explicit-tainted-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gemini-gw.example.com/v1beta",
+        "GEMINI_API_KEY=sk-agy-ok",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(
+      codexToml,
+      ['model_provider = "openai"', "[model_providers.openai]", 'name = "OpenAI"'].join(
         "\n",
       ),
     );
-    expect(Object.getPrototypeOf(envParsed)).toBeNull();
-    expect(envParsed.OMNIROUTE_API_KEY).toBe("sk-safe");
-    expect(Object.hasOwn(envParsed, "__proto__")).toBe(false);
-    expect(Object.hasOwn(envParsed, "constructor")).toBe(false);
+    fs.chmodSync(codexToml, 0o644);
+
+    // Explicit omnirouteCodexKey with blank omnirouteBaseUrl must NOT inherit GOOGLE_GEMINI_BASE_URL
+    const resolved = resolveGatewayConfig(
+      baseSettings({
+        omnirouteBaseUrl: "",
+        omnirouteCodexKey: "sk-explicit-codex",
+      }),
+      { homeDir },
+    );
+
+    expect(resolved.targets.map((t) => t.id)).toEqual([
+      "omniroute:acp-antigravity",
+    ]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("omniroute:codex") && w.includes("omnirouteBaseUrl"),
+      ),
+    ).toBe(true);
   });
 });

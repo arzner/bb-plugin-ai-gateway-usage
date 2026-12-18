@@ -539,57 +539,123 @@ export function readRestrictedLocalFile(
   }
 }
 
-/**
- * Parse a simple `.env` file (`KEY=VALUE`, optional `export ` prefix, single/double quotes).
- */
-export function parseDotenv(content: string): Record<string, string> {
-  const result = Object.create(null) as Record<string, string>;
-  const lines = content.split(/\r?\n/);
+export type DotenvParseResult =
+  | { ok: true; vars: Record<string, string> }
+  | { ok: false; error: string };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+const DISALLOWED_DOTENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function hasUnescapedQuote(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === "\\" && i + 1 < value.length) {
+      i += 1;
+      continue;
+    }
+    if (value[i] === '"' || value[i] === "'") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly parse a `.env` file (`KEY=VALUE`, optional `export ` prefix,
+ * single/double quotes) fail-closed. Any malformed non-comment line returns
+ * `{ ok: false, error }`.
+ */
+export function parseDotenvDetailed(content: string): DotenvParseResult {
+  const result = Object.create(null) as Record<string, string>;
+  const normalized = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const lines = normalized.split(/\r?\n/);
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const lineNo = lineIndex + 1;
+    const trimmed = lines[lineIndex]!.trim();
     if (!trimmed || trimmed.startsWith("#")) {
       continue;
     }
 
-    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+    const exportMatch = /^export\s+(.+)$/u.exec(trimmed);
+    const withoutExport = exportMatch ? exportMatch[1]!.trim() : trimmed;
     const eqIndex = withoutExport.indexOf("=");
     if (eqIndex <= 0) {
-      continue;
+      return {
+        ok: false,
+        error: `Malformed .env assignment on line ${lineNo} (missing "=")`,
+      };
     }
 
     const key = withoutExport.slice(0, eqIndex).trim();
-    if (
-      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ||
-      key === "__proto__" ||
-      key === "constructor" ||
-      key === "prototype"
-    ) {
-      continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key) || DISALLOWED_DOTENV_KEYS.has(key)) {
+      return {
+        ok: false,
+        error: `Invalid .env variable name on line ${lineNo}`,
+      };
     }
 
-    let value = withoutExport.slice(eqIndex + 1).trim();
-    if (value.startsWith("\"") && value.length >= 2) {
-      const closing = findClosingQuote(value, "\"");
-      if (closing !== -1) {
-        value = unescapeDoubleQuoted(value.slice(1, closing));
+    const rawValue = withoutExport.slice(eqIndex + 1).trim();
+    let value: string;
+    if (rawValue.startsWith('"')) {
+      const closing = findClosingQuote(rawValue, '"');
+      if (closing === -1) {
+        return {
+          ok: false,
+          error: `Unclosed double-quoted value for ${key} on line ${lineNo}`,
+        };
       }
-    } else if (value.startsWith("'") && value.length >= 2) {
-      const closing = value.indexOf("'", 1);
-      if (closing !== -1) {
-        value = value.slice(1, closing);
+      const trailing = rawValue.slice(closing + 1);
+      if (trailing.length > 0 && !/^\s+#/u.test(trailing)) {
+        return {
+          ok: false,
+          error: `Unexpected trailing characters after quoted value for ${key} on line ${lineNo}`,
+        };
       }
+      value = unescapeDoubleQuoted(rawValue.slice(1, closing));
+    } else if (rawValue.startsWith("'")) {
+      const closing = rawValue.indexOf("'", 1);
+      if (closing === -1) {
+        return {
+          ok: false,
+          error: `Unclosed single-quoted value for ${key} on line ${lineNo}`,
+        };
+      }
+      const trailing = rawValue.slice(closing + 1);
+      if (trailing.length > 0 && !/^\s+#/u.test(trailing)) {
+        return {
+          ok: false,
+          error: `Unexpected trailing characters after quoted value for ${key} on line ${lineNo}`,
+        };
+      }
+      value = rawValue.slice(1, closing);
     } else {
-      const commentIdx = value.search(/\s+#/);
+      let unquoted = rawValue;
+      const commentIdx = unquoted.search(/\s+#/);
       if (commentIdx !== -1) {
-        value = value.slice(0, commentIdx).trim();
+        unquoted = unquoted.slice(0, commentIdx).trim();
       }
+      if (hasUnescapedQuote(unquoted)) {
+        return {
+          ok: false,
+          error: `Unexpected quote character in unquoted value for ${key} on line ${lineNo}`,
+        };
+      }
+      value = unquoted;
     }
 
     result[key] = value;
   }
 
-  return result;
+  return { ok: true, vars: result };
+}
+
+/**
+ * Parse a simple `.env` file (`KEY=VALUE`, optional `export ` prefix, single/double quotes).
+ */
+export function parseDotenv(content: string): Record<string, string> {
+  const parsed = parseDotenvDetailed(content);
+  return parsed.ok
+    ? parsed.vars
+    : (Object.create(null) as Record<string, string>);
 }
 
 function findClosingQuote(value: string, quote: string): number {
@@ -648,15 +714,27 @@ export interface ParsedCodexBaseUrl {
   hasExplicitModelProvider: boolean;
 }
 
+function resolveTomlUrlCandidates(
+  rawCandidates: ReadonlyArray<string | undefined>,
+): { baseUrl?: string; invalid: boolean } {
+  const resolved = resolveCandidateUrls(rawCandidates);
+  if (resolved.invalid || resolved.conflict) {
+    return { baseUrl: undefined, invalid: true };
+  }
+  return { baseUrl: resolved.baseUrl, invalid: false };
+}
+
 /**
  * Extract the active `base_url` from a Codex `config.toml` file using a
  * fail-closed TOML v1.0 parser:
- * - Any TOML syntax error or non-string active `model_provider` / `base_url`
- *   returns `{ baseUrl: undefined, invalid: true }`.
- * - When top-level `model_provider` is declared, inspect ONLY `[model_providers.<model_provider>]`.
- *   Never fall back to top-level `base_url` or any inactive `[model_providers.*]` table.
- * - When `model_provider` is not declared, inspect ONLY top-level `base_url`.
- *   Inactive `[model_providers.*]` sections are ignored.
+ * - Any TOML syntax error or non-string active `model_provider` / `base_url` /
+ *   `openai_base_url` returns `{ baseUrl: undefined, invalid: true }`.
+ * - When top-level `model_provider` is declared, inspect ONLY the exact key
+ *   `[model_providers.<model_provider>]` (never `.trim()` the provider key and
+ *   never fall back to top-level `base_url` or inactive tables). When
+ *   `model_provider === "openai"`, also honor top-level `openai_base_url`.
+ * - When `model_provider` is not declared, inspect top-level `base_url` and
+ *   top-level `openai_base_url` (failing closed if they conflict or are invalid).
  */
 export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBaseUrl {
   const parsed = parseToml(content);
@@ -665,74 +743,76 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
   }
 
   const root = parsed.value;
-  if (Object.hasOwn(root, "model_provider")) {
+  const hasModelProvider = Object.hasOwn(root, "model_provider");
+
+  let rawTopLevelOpenAiBaseUrl: string | undefined;
+  if (Object.hasOwn(root, "openai_base_url")) {
+    if (typeof root.openai_base_url !== "string") {
+      return {
+        baseUrl: undefined,
+        invalid: true,
+        hasExplicitModelProvider: hasModelProvider,
+      };
+    }
+    rawTopLevelOpenAiBaseUrl = root.openai_base_url;
+  }
+
+  if (hasModelProvider) {
     const rawProvider = root.model_provider;
-    if (typeof rawProvider !== "string") {
-      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
-    }
-    const activeProvider = rawProvider.trim();
-    if (activeProvider.length === 0) {
+    if (typeof rawProvider !== "string" || rawProvider.trim().length === 0) {
       return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
     }
 
-    if (!Object.hasOwn(root, "model_providers")) {
-      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
+    let rawProviderBaseUrl: string | undefined;
+    if (Object.hasOwn(root, "model_providers")) {
+      const providersTable = root.model_providers;
+      if (!isTomlTable(providersTable)) {
+        return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+      }
+
+      if (Object.hasOwn(providersTable, rawProvider)) {
+        const activeTable = providersTable[rawProvider];
+        if (!isTomlTable(activeTable)) {
+          return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+        }
+        if (Object.hasOwn(activeTable, "base_url")) {
+          if (typeof activeTable.base_url !== "string") {
+            return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+          }
+          rawProviderBaseUrl = activeTable.base_url;
+        }
+      }
     }
 
-    const providersTable = root.model_providers;
-    if (!isTomlTable(providersTable)) {
-      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
-    }
-
-    if (!Object.hasOwn(providersTable, activeProvider)) {
-      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
-    }
-
-    const activeTable = providersTable[activeProvider];
-    if (!isTomlTable(activeTable)) {
-      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
-    }
-
-    if (!Object.hasOwn(activeTable, "base_url")) {
-      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
-    }
-
-    const rawBaseUrl = activeTable.base_url;
-    if (typeof rawBaseUrl !== "string") {
-      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
-    }
-
-    const trimmed = rawBaseUrl.trim();
-    if (trimmed.length === 0) {
-      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
-    }
-
-    const normalized = normalizeGatewayBaseUrl(trimmed);
-    if (normalized === null) {
-      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
-    }
-    return { baseUrl: normalized, invalid: false, hasExplicitModelProvider: true };
+    const candidates =
+      rawProvider === "openai"
+        ? [rawProviderBaseUrl, rawTopLevelOpenAiBaseUrl]
+        : [rawProviderBaseUrl];
+    const resolved = resolveTomlUrlCandidates(candidates);
+    return {
+      baseUrl: resolved.baseUrl,
+      invalid: resolved.invalid,
+      hasExplicitModelProvider: true,
+    };
   }
 
-  if (!Object.hasOwn(root, "base_url")) {
-    return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: false };
+  let rawTopLevelBaseUrl: string | undefined;
+  if (Object.hasOwn(root, "base_url")) {
+    if (typeof root.base_url !== "string") {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
+    }
+    rawTopLevelBaseUrl = root.base_url;
   }
 
-  const rawTopLevel = root.base_url;
-  if (typeof rawTopLevel !== "string") {
-    return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
-  }
-
-  const trimmed = rawTopLevel.trim();
-  if (trimmed.length === 0) {
-    return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: false };
-  }
-
-  const normalized = normalizeGatewayBaseUrl(trimmed);
-  if (normalized === null) {
-    return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
-  }
-  return { baseUrl: normalized, invalid: false, hasExplicitModelProvider: false };
+  const resolved = resolveTomlUrlCandidates([
+    rawTopLevelBaseUrl,
+    rawTopLevelOpenAiBaseUrl,
+  ]);
+  return {
+    baseUrl: resolved.baseUrl,
+    invalid: resolved.invalid,
+    hasExplicitModelProvider: false,
+  };
 }
 
 /**
@@ -832,9 +912,20 @@ export function discoverLocalOmniRoute(
     expectedUid,
   });
   if (runtimeEnv.ok) {
-    envVars = parseDotenv(runtimeEnv.content);
-    codexKey = nonEmptyString(envVars.OMNIROUTE_API_KEY);
-    antigravityKey = nonEmptyString(envVars.GEMINI_API_KEY);
+    const parsedEnv = parseDotenvDetailed(runtimeEnv.content);
+    if (parsedEnv.ok) {
+      envVars = parsedEnv.vars;
+      codexKey = nonEmptyString(envVars.OMNIROUTE_API_KEY);
+      antigravityKey = nonEmptyString(envVars.GEMINI_API_KEY);
+    } else {
+      runtimeEnvRejected = true;
+      warnings.push(
+        `Refusing to use malformed ~/.config/bb/omniroute-runtime.env: ${parsedEnv.error}`,
+      );
+      warnings.push(
+        "Disabled auto-discovered local OmniRoute keys because ~/.config/bb/omniroute-runtime.env failed syntax checks.",
+      );
+    }
   } else if (runtimeEnv.reason !== "missing") {
     runtimeEnvRejected = true;
     warnings.push(runtimeEnv.message);
