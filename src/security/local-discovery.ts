@@ -34,6 +34,7 @@ export type LocalFileReadResult =
         | "permissive_mode"
         | "toctou_mismatch"
         | "too_large"
+        | "invalid_encoding"
         | "io_error";
       message: string;
     };
@@ -503,9 +504,22 @@ export function readRestrictedLocalFile(
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
 
+    let content: string;
+    try {
+      content = new TextDecoder("utf-8", { fatal: true }).decode(
+        Buffer.concat(chunks, totalRead),
+      );
+    } catch {
+      return {
+        ok: false,
+        reason: "invalid_encoding",
+        message: `Refusing to read ${filePath}: file is not valid UTF-8`,
+      };
+    }
+
     return {
       ok: true,
-      content: Buffer.concat(chunks, totalRead).toString("utf8"),
+      content,
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

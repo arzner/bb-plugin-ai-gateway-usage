@@ -7,6 +7,8 @@ import {
   normalizeGatewayBaseUrl,
   parseDotenvDetailed,
   readRestrictedLocalFile,
+  type DiscoveredOmniRouteConfig,
+  type DiscoveredProviderUrlState,
   type LocalDiscoveryOptions,
 } from "./security/local-discovery.js";
 
@@ -281,6 +283,137 @@ function readExtraTargetKeyFile(
   return { apiKey: firstLine };
 }
 
+function providerUrlStateForKeySetting(
+  keySetting: SecretKeySettingName,
+  discovered: DiscoveredOmniRouteConfig,
+): DiscoveredProviderUrlState {
+  switch (keySetting) {
+    case "omnirouteCodexKey":
+      return discovered.providerUrls.codex;
+    case "omnirouteClaudeKey":
+      return discovered.providerUrls.claude;
+    case "omnirouteAntigravityKey":
+      return discovered.providerUrls.antigravity;
+  }
+}
+
+function providerUrlStateForSlug(
+  rawSlug: string,
+  discovered: DiscoveredOmniRouteConfig,
+): DiscoveredProviderUrlState | null {
+  const normalized = rawSlug.trim().toLowerCase();
+  if (
+    normalized === "codex" ||
+    normalized === "openai" ||
+    normalized === "openai-codex"
+  ) {
+    return discovered.providerUrls.codex;
+  }
+  if (
+    normalized === "claude" ||
+    normalized === "anthropic" ||
+    normalized === "claude-code"
+  ) {
+    return discovered.providerUrls.claude;
+  }
+  if (
+    normalized === "agy" ||
+    normalized === "antigravity" ||
+    normalized === "acp-antigravity" ||
+    normalized === "google-antigravity"
+  ) {
+    return discovered.providerUrls.antigravity;
+  }
+  return null;
+}
+
+function resolveExtraTargetBaseUrl(
+  entry: ExtraTargetEntry,
+  explicitBaseUrl: string | null,
+  sharedHostUrl: string | null,
+  discovered: DiscoveredOmniRouteConfig,
+): { baseUrl: string | null; warning?: string } {
+  if (entry.baseUrl) {
+    const normalized = normalizeGatewayBaseUrl(entry.baseUrl);
+    return normalized
+      ? { baseUrl: normalized }
+      : {
+          baseUrl: null,
+          warning: `Skipped target "${entry.id}": invalid baseUrl.`,
+        };
+  }
+
+  if (explicitBaseUrl !== null) {
+    return { baseUrl: explicitBaseUrl };
+  }
+
+  const targetState = providerUrlStateForSlug(
+    entry.gatewayProviderHint ?? entry.providerId,
+    discovered,
+  );
+
+  if (entry.keySetting) {
+    const settingState = providerUrlStateForKeySetting(
+      entry.keySetting,
+      discovered,
+    );
+    if (settingState.tainted || !settingState.baseUrl) {
+      return {
+        baseUrl: null,
+        warning: settingState.tainted
+          ? `Skipped target "${entry.id}": local gateway URL discovery for secret setting "${entry.keySetting}" is ambiguous or tainted; set baseUrl on the extra target or configure omnirouteBaseUrl.`
+          : `Skipped target "${entry.id}": no baseUrl configured or discovered for secret setting "${entry.keySetting}".`,
+      };
+    }
+    if (
+      targetState !== null &&
+      (targetState.tainted ||
+        !targetState.baseUrl ||
+        targetState.baseUrl !== settingState.baseUrl)
+    ) {
+      return {
+        baseUrl: null,
+        warning: `Skipped target "${entry.id}": discovered gateway URL for provider "${entry.gatewayProviderHint ?? entry.providerId}" does not unambiguously match "${entry.keySetting}"; set baseUrl explicitly on the extra target or configure omnirouteBaseUrl.`,
+      };
+    }
+    return { baseUrl: settingState.baseUrl };
+  }
+
+  // entry.keyFile
+  if (targetState !== null) {
+    if (targetState.tainted) {
+      return {
+        baseUrl: null,
+        warning: `Skipped target "${entry.id}": local gateway URL discovery for provider "${entry.gatewayProviderHint ?? entry.providerId}" is ambiguous or tainted; set baseUrl on the extra target or configure omnirouteBaseUrl.`,
+      };
+    }
+    if (!targetState.baseUrl) {
+      return {
+        baseUrl: null,
+        warning: `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
+      };
+    }
+    return { baseUrl: targetState.baseUrl };
+  }
+
+  // Custom unknown provider slug with keyFile: only use sharedHostUrl when the host
+  // has zero ambiguity and no built-in provider's URL state is tainted.
+  const anyProviderTainted =
+    discovered.providerUrls.codex.tainted ||
+    discovered.providerUrls.claude.tainted ||
+    discovered.providerUrls.antigravity.tainted;
+  if (!discovered.hostUrlsAmbiguous && !anyProviderTainted && sharedHostUrl) {
+    return { baseUrl: sharedHostUrl };
+  }
+  return {
+    baseUrl: null,
+    warning:
+      discovered.hostUrlsAmbiguous || anyProviderTainted
+        ? `Skipped target "${entry.id}": local gateway URLs are ambiguous or tainted; set baseUrl on the extra target or configure omnirouteBaseUrl.`
+        : `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
+  };
+}
+
 export function resolveGatewayConfig(
   settings: PluginSettingsSnapshot,
   discoveryOptions?: LocalDiscoveryOptions,
@@ -452,7 +585,6 @@ export function resolveGatewayConfig(
     );
   }
 
-  const extraDefaultBaseUrl = explicitBaseUrl ?? sharedHostUrl;
   const rawExtra = settings.extraTargetsJson.trim();
   if (rawExtra.length > 0 && rawExtra !== "[]") {
     let parsedJson: unknown;
@@ -476,26 +608,20 @@ export function resolveGatewayConfig(
             );
             continue;
           }
-          const resolvedBaseUrl = entry.baseUrl
-            ? normalizeGatewayBaseUrl(entry.baseUrl)
-            : extraDefaultBaseUrl;
-          if (!resolvedBaseUrl) {
+          const baseUrlResolution = resolveExtraTargetBaseUrl(
+            entry,
+            explicitBaseUrl,
+            sharedHostUrl,
+            discovered,
+          );
+          if (!baseUrlResolution.baseUrl) {
             anyKeyWithoutBaseUrl = true;
-            if (
-              !entry.baseUrl &&
-              explicitBaseUrl === null &&
-              discovered.hostUrlsAmbiguous
-            ) {
-              warnings.push(
-                `Skipped target "${entry.id}": multiple or invalid local gateway URLs were discovered; set baseUrl on the extra target or configure omnirouteBaseUrl.`,
-              );
-            } else {
-              warnings.push(
-                `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
-              );
+            if (baseUrlResolution.warning) {
+              warnings.push(baseUrlResolution.warning);
             }
             continue;
           }
+          const resolvedBaseUrl = baseUrlResolution.baseUrl;
 
           let apiKey: string | null = null;
           if (entry.keySetting) {

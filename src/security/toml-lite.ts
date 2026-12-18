@@ -10,6 +10,7 @@ export interface TomlDateTime {
 export type TomlValue =
   | string
   | number
+  | bigint
   | boolean
   | TomlDateTime
   | TomlValue[]
@@ -250,6 +251,7 @@ class TomlParser {
   }
 
   parse(): TomlTable {
+    this.validateUnicodeScalarValues();
     while (this.pos < this.src.length) {
       this.skipWsAndCommentsAndNewlines();
       if (this.pos >= this.src.length) {
@@ -281,6 +283,27 @@ class TomlParser {
 
     this.closeDottedScope(this.currentBlockDottedTables, "dotted-closed");
     return this.root;
+  }
+
+  private validateUnicodeScalarValues(): void {
+    for (let i = 0; i < this.src.length; i += 1) {
+      const code = this.src.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < this.src.length ? this.src.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+        throw new TomlParseError(
+          `Unpaired high surrogate U+${code.toString(16).toUpperCase()} at offset ${i}`,
+        );
+      }
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        throw new TomlParseError(
+          `Unpaired low surrogate U+${code.toString(16).toUpperCase()} at offset ${i}`,
+        );
+      }
+    }
   }
 
   private peek(offset = 0): string {
@@ -891,7 +914,7 @@ class TomlParser {
     }
   }
 
-  private parsePrimitive(): number | boolean | TomlDateTime {
+  private parsePrimitive(): number | bigint | boolean | TomlDateTime {
     const start = this.pos;
     // Handle RFC 3339 date-time with a single space separator (e.g. "2026-01-01 12:00:00Z").
     while (this.pos < this.src.length) {
@@ -942,20 +965,22 @@ class TomlParser {
       return Number.NaN;
     }
 
-    // Hex / Octal / Binary integers
+    // Hex / Octal / Binary integers (lossless via BigInt)
     if (/^0x[0-9a-fA-F](?:_?[0-9a-fA-F])*$/u.test(token)) {
-      return Number.parseInt(token.slice(2).replace(/_/gu, ""), 16);
+      return BigInt(`0x${token.slice(2).replace(/_/gu, "")}`);
     }
     if (/^0o[0-7](?:_?[0-7])*$/u.test(token)) {
-      return Number.parseInt(token.slice(2).replace(/_/gu, ""), 8);
+      return BigInt(`0o${token.slice(2).replace(/_/gu, "")}`);
     }
     if (/^0b[01](?:_?[01])*$/u.test(token)) {
-      return Number.parseInt(token.slice(2).replace(/_/gu, ""), 2);
+      return BigInt(`0b${token.slice(2).replace(/_/gu, "")}`);
     }
 
-    // Decimal integer
+    // Decimal integer (lossless via BigInt; strip leading "+" which BigInt rejects)
     if (/^[+-]?(?:0|[1-9](?:_?[0-9])*)$/u.test(token)) {
-      return Number(token.replace(/_/gu, ""));
+      const cleaned = token.replace(/_/gu, "");
+      const normalized = cleaned.startsWith("+") ? cleaned.slice(1) : cleaned;
+      return BigInt(normalized);
     }
 
     // Float
@@ -977,12 +1002,17 @@ class TomlParser {
 }
 
 /**
- * Parse a TOML v1.0 document fail-closed. Returns `{ ok: false, error }` on any
- * syntax violation or invalid structure.
+ * Parse a TOML v1.0 document fail-closed. Accepts a UTF-8 byte buffer (`Uint8Array`)
+ * or a valid Unicode string; returns `{ ok: false, error }` on invalid UTF-8,
+ * unpaired UTF-16 surrogates, syntax violations, or invalid structure.
  */
-export function parseToml(content: string): TomlParseResult {
+export function parseToml(content: string | Uint8Array): TomlParseResult {
   try {
-    const parser = new TomlParser(content);
+    const text =
+      content instanceof Uint8Array
+        ? new TextDecoder("utf-8", { fatal: true }).decode(content)
+        : content;
+    const parser = new TomlParser(text);
     return { ok: true, value: parser.parse() };
   } catch (error) {
     return {

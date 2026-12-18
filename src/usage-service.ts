@@ -189,6 +189,7 @@ export class UsageService {
   private readonly allocatedIdSet = new Set<string>();
   private salt: string;
   private persistChain: Promise<void> = Promise.resolve();
+  private kvReadFailed = false;
   private disposed = false;
 
   constructor(options: UsageServiceOptions) {
@@ -213,36 +214,57 @@ export class UsageService {
    */
   async init(): Promise<void> {
     let loadedValidState = false;
-    if (this.kv) {
-      try {
-        const raw = await this.kv.get<unknown>(KV_BINDINGS_KEY);
-        const parsed = persistedBindingsStateSchema.safeParse(raw);
-        if (parsed.success) {
-          loadedValidState = true;
-          this.salt = parsed.data.salt;
-          this.targetBindings.clear();
-          this.allocatedIds.length = 0;
-          this.allocatedIdSet.clear();
+    let kvReadSucceeded = false;
 
-          for (const id of parsed.data.allocatedIds ?? []) {
-            this.recordAllocatedId(id);
-          }
-          for (const [logicalId, entry] of Object.entries(parsed.data.bindings)) {
-            this.targetBindings.set(logicalId, {
-              fingerprint: entry.fingerprint,
-              publicId: entry.publicId,
-              lastObservedAt: entry.lastObservedAt,
-            });
-            this.recordAllocatedId(entry.publicId);
+    if (this.kv) {
+      let raw: unknown;
+      let readOk = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          raw = await this.kv.get<unknown>(KV_BINDINGS_KEY);
+          readOk = true;
+          break;
+        } catch {
+          // Retry once on transient KV read error before entering read-only fallback.
+        }
+      }
+
+      if (!readOk) {
+        this.kvReadFailed = true;
+      } else {
+        kvReadSucceeded = true;
+        if (raw !== undefined) {
+          const parsed = persistedBindingsStateSchema.safeParse(raw);
+          if (parsed.success) {
+            loadedValidState = true;
+            this.salt = parsed.data.salt;
+            this.targetBindings.clear();
+            this.allocatedIds.length = 0;
+            this.allocatedIdSet.clear();
+
+            for (const id of parsed.data.allocatedIds ?? []) {
+              this.recordAllocatedId(id);
+            }
+            for (const [logicalId, entry] of Object.entries(parsed.data.bindings)) {
+              this.targetBindings.set(logicalId, {
+                fingerprint: entry.fingerprint,
+                publicId: entry.publicId,
+                lastObservedAt: entry.lastObservedAt,
+              });
+              this.recordAllocatedId(entry.publicId);
+            }
           }
         }
-      } catch {
-        // Fall back to fresh in-memory bindings if KV read fails.
       }
     }
 
     const { changed } = this.syncTargetBindings(this.getConfig().targets);
-    if (this.kv && (!loadedValidState || changed)) {
+    if (
+      this.kv &&
+      kvReadSucceeded &&
+      !this.kvReadFailed &&
+      (!loadedValidState || changed)
+    ) {
       await this.schedulePersist();
     }
   }
@@ -276,7 +298,7 @@ export class UsageService {
   }
 
   private schedulePersist(): Promise<void> {
-    if (!this.kv || this.disposed) {
+    if (!this.kv || this.disposed || this.kvReadFailed) {
       return this.persistChain;
     }
     const bindingsObj: Record<string, TargetBindingRecord> = Object.create(null);

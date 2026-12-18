@@ -782,25 +782,63 @@ describe("configuration resolution & extraTargetsJson validation", () => {
       apiKey: "sk-codex-gw-c",
     });
 
-    // An extra target omitting baseUrl on a multi-URL host must be skipped with warning
+    // Extra targets omitting baseUrl on a multi-URL host:
+    // - A matching providerId + keySetting resolves strictly to that provider's own URL (gw-c).
+    // - A cross-provider keySetting mismatch or unattributed custom target is skipped with a warning.
+    const customKeyFile = path.join(bbDir, "custom-extra.key");
+    fs.writeFileSync(customKeyFile, "sk-custom-extra\n");
+    fs.chmodSync(customKeyFile, 0o600);
+
     const resolvedWithExtra = resolveGatewayConfig(
       baseSettings({
         omnirouteCodexKey: "sk-slot-codex",
         extraTargetsJson: JSON.stringify([
           {
-            id: "omniroute:extra-no-url",
+            id: "omniroute:extra-codex-matched",
             adapter: "omniroute",
             providerId: "codex",
-            label: "Extra",
+            label: "Extra Codex",
             keySetting: "omnirouteCodexKey",
+          },
+          {
+            id: "omniroute:extra-cross-provider",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Extra Cross",
+            keySetting: "omnirouteCodexKey",
+          },
+          {
+            id: "omniroute:extra-no-url",
+            adapter: "omniroute",
+            providerId: "custom-agent",
+            label: "Extra Custom",
+            keyFile: customKeyFile,
           },
         ]),
       }),
       { homeDir },
     );
     expect(
+      resolvedWithExtra.targets.find(
+        (t) => t.id === "omniroute:extra-codex-matched",
+      ),
+    ).toMatchObject({
+      baseUrl: "https://gw-c.example.com",
+      apiKey: "sk-slot-codex",
+    });
+    expect(
+      resolvedWithExtra.targets.some(
+        (t) => t.id === "omniroute:extra-cross-provider",
+      ),
+    ).toBe(false);
+    expect(
       resolvedWithExtra.targets.some((t) => t.id === "omniroute:extra-no-url"),
     ).toBe(false);
+    expect(
+      resolvedWithExtra.warnings.some((w) =>
+        w.includes("omniroute:extra-cross-provider"),
+      ),
+    ).toBe(true);
     expect(
       resolvedWithExtra.warnings.some((w) => w.includes("omniroute:extra-no-url")),
     ).toBe(true);
@@ -1295,11 +1333,27 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     );
     fs.chmodSync(codexToml, 0o644);
 
-    // Explicit omnirouteCodexKey with blank omnirouteBaseUrl must NOT inherit GOOGLE_GEMINI_BASE_URL
+    // Explicit omnirouteCodexKey + extraTargetsJson without baseUrl must NOT inherit GOOGLE_GEMINI_BASE_URL
     const resolved = resolveGatewayConfig(
       baseSettings({
         omnirouteBaseUrl: "",
         omnirouteCodexKey: "sk-explicit-codex",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "omniroute:codex-extra",
+            adapter: "omniroute",
+            providerId: "codex",
+            label: "Codex Extra",
+            keySetting: "omnirouteCodexKey",
+          },
+          {
+            id: "omniroute:cross-provider",
+            adapter: "omniroute",
+            providerId: "acp-antigravity",
+            label: "Cross Provider",
+            keySetting: "omnirouteCodexKey",
+          },
+        ]),
       }),
       { homeDir },
     );
@@ -1312,5 +1366,138 @@ describe("configuration resolution & extraTargetsJson validation", () => {
         (w) => w.includes("omniroute:codex") && w.includes("omnirouteBaseUrl"),
       ),
     ).toBe(true);
+    expect(
+      resolved.warnings.some((w) => w.includes("omniroute:codex-extra")),
+    ).toBe(true);
+    expect(
+      resolved.warnings.some((w) => w.includes("omniroute:cross-provider")),
+    ).toBe(true);
+
+    // Cross-provider keySetting mismatch when both providers have DIFFERENT clean URLs
+    // (no baseUrl on extra target and no explicit omnirouteBaseUrl) must also be skipped
+    fs.writeFileSync(
+      codexToml,
+      [
+        'model_provider = "omniroute"',
+        "[model_providers.omniroute]",
+        'base_url = "https://codex-gw.example.com/v1"',
+      ].join("\n"),
+    );
+    const resolvedCrossMismatch = resolveGatewayConfig(
+      baseSettings({
+        omnirouteBaseUrl: "",
+        omnirouteCodexKey: "sk-explicit-codex",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "omniroute:cross-mismatch",
+            adapter: "omniroute",
+            providerId: "acp-antigravity",
+            label: "Cross Mismatch",
+            keySetting: "omnirouteCodexKey",
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(
+      resolvedCrossMismatch.targets.some(
+        (t) => t.id === "omniroute:cross-mismatch",
+      ),
+    ).toBe(false);
+    expect(
+      resolvedCrossMismatch.warnings.some((w) =>
+        w.includes("omniroute:cross-mismatch"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects invalid UTF-8 in local files/TOML and parses 64-bit TOML integers losslessly as bigint", () => {
+    const homeDir = makeTempDir("fake-home-utf8-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gemini-gw.example.com/v1beta",
+        "OMNIROUTE_API_KEY=sk-codex-blocked",
+        "GEMINI_API_KEY=sk-agy-ok",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    // Corrupted UTF-8 bytes inside a # comment in ~/.codex/config.toml
+    const codexToml = path.join(codexDir, "config.toml");
+    const invalidUtf8Toml = Buffer.concat([
+      Buffer.from([0x23, 0x20, 0xff, 0xfe, 0x0a]),
+      Buffer.from('base_url = "https://bad.example.com/v1"\n', "utf8"),
+    ]);
+    fs.writeFileSync(codexToml, invalidUtf8Toml);
+    fs.chmodSync(codexToml, 0o644);
+
+    const directRead = readRestrictedLocalFile(codexToml, {
+      requireStrictPermissions: false,
+      rejectGroupWorldWritable: true,
+    });
+    expect(directRead.ok).toBe(false);
+    if (!directRead.ok) {
+      expect(directRead.reason).toBe("invalid_encoding");
+    }
+
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    expect(discovered.providerUrls.codex.tainted).toBe(true);
+    expect(discovered.providerUrls.codex.reason).toBe("invalid");
+    expect(discovered.providerUrls.antigravity.baseUrl).toBe(
+      "https://gemini-gw.example.com",
+    );
+
+    // Invalid UTF-8 in omniroute-runtime.env fails closed across all discovered keys
+    const claudeKeyFile = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKeyFile, "sk-claude-blocked\n");
+    fs.chmodSync(claudeKeyFile, 0o600);
+    fs.writeFileSync(
+      codexToml,
+      'base_url = "https://codex-gw.example.com/v1"\n',
+    );
+    fs.writeFileSync(
+      envFile,
+      Buffer.concat([
+        Buffer.from([0x23, 0x20, 0xff, 0x0a]),
+        Buffer.from("OMNIROUTE_API_KEY=sk-x\n", "utf8"),
+      ]),
+    );
+    const resolvedInvalidEnv = resolveGatewayConfig(baseSettings(), { homeDir });
+    expect(resolvedInvalidEnv.targets).toEqual([]);
+
+    // parseToml rejects invalid UTF-8 Uint8Array and lone UTF-16 surrogates
+    expect(parseToml(new Uint8Array(invalidUtf8Toml)).ok).toBe(false);
+    expect(parseToml(`# lone high surrogate \uD800\nkey = "ok"\n`).ok).toBe(
+      false,
+    );
+    expect(parseToml(`key = "lone low \uDC00"\n`).ok).toBe(false);
+
+    // Lossless 64-bit TOML integers via BigInt
+    const parsedInts = parseToml(
+      [
+        "max_i64 = 9223372036854775807",
+        "min_i64 = -9223372036854775808",
+        "hex_i64 = 0x7fff_ffff_ffff_ffff",
+        "pos_zero = +0",
+        "neg_zero = -0",
+        "float_val = 1.5",
+      ].join("\n"),
+    );
+    expect(parsedInts.ok).toBe(true);
+    if (parsedInts.ok) {
+      expect(parsedInts.value.max_i64).toBe(9223372036854775807n);
+      expect(parsedInts.value.min_i64).toBe(-9223372036854775808n);
+      expect(parsedInts.value.hex_i64).toBe(9223372036854775807n);
+      expect(parsedInts.value.pos_zero).toBe(0n);
+      expect(parsedInts.value.neg_zero).toBe(0n);
+      expect(parsedInts.value.float_val).toBe(1.5);
+    }
   });
 });

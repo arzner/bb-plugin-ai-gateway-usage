@@ -1022,4 +1022,139 @@ describe("AI Gateway Usage plugin server integration", () => {
 
     await service2.dispose();
   });
+
+  it("retries kv.get once and refuses to overwrite healthy persisted KV bindings on persistent kv.get errors", async () => {
+    const store = new Map<string, unknown>();
+    let failGetCount = 0;
+    let setCalls = 0;
+
+    const flakyKv = {
+      async get<T>(key: string): Promise<T | undefined> {
+        if (failGetCount > 0) {
+          failGetCount -= 1;
+          throw new Error("transient sqlite busy");
+        }
+        return store.get(key) as T | undefined;
+      },
+      async set(key: string, value: unknown): Promise<void> {
+        setCalls += 1;
+        store.set(key, structuredClone(value));
+      },
+      async delete(key: string): Promise<void> {
+        store.delete(key);
+      },
+      async list(prefix?: string): Promise<string[]> {
+        return [...store.keys()].filter((k) => !prefix || k.startsWith(prefix));
+      },
+    };
+
+    let nowMs = Date.parse("2026-12-17T22:00:00.000Z");
+    let failUpstream = false;
+    const makeRegistry = () =>
+      new GatewayAdapterRegistry([
+        new OmniRouteUsageAdapter({
+          fetchImpl: async (input) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/v1/me/status")) {
+              if (failUpstream) {
+                return new Response("Bad Gateway", { status: 502 });
+              }
+              return okCodexStatus(25, 0.5);
+            }
+            return new Response("Not Found", { status: 404 });
+          },
+        }),
+      ]);
+
+    const makeConfig = () => ({
+      sourceLabel: "AI Gateway",
+      targets: [
+        {
+          id: "omniroute:codex",
+          adapter: "omniroute" as const,
+          providerId: "codex",
+          gatewayProviderHint: "codex",
+          label: "Codex (OmniRoute)",
+          baseUrl: "https://gateway.example.com",
+          apiKey: "sk-key-stable",
+        },
+      ],
+    });
+
+    // 1. Healthy initial instance writes persisted binding + tObs to KV
+    const service1 = new UsageService({
+      registry: makeRegistry(),
+      getConfig: makeConfig,
+      kv: flakyKv,
+      now: () => nowMs,
+    });
+    await service1.init();
+    const id1 = service1.listResources().resources[0]!.id;
+    const tObs = nowMs;
+    const res1 = await service1.getResource({ resourceId: id1, refresh: false });
+    expect(res1.usage.status).toBe("ok");
+    expect(res1.observedAt).toBe(tObs);
+    await service1.dispose();
+
+    // 2. Subcase A: kv.get fails once, then succeeds on immediate retry in init()
+    failGetCount = 1;
+    failUpstream = true;
+    nowMs += 60_000;
+    const serviceRetry = new UsageService({
+      registry: makeRegistry(),
+      getConfig: makeConfig,
+      kv: flakyKv,
+      now: () => nowMs,
+    });
+    await serviceRetry.init();
+    expect(serviceRetry.listResources().resources[0]!.id).toBe(id1);
+    const retryRes = await serviceRetry.getResource({
+      resourceId: id1,
+      refresh: false,
+    });
+    expect(retryRes.usage.status).toBe("error");
+    expect(retryRes.observedAt).toBe(tObs);
+    await serviceRetry.dispose();
+
+    // 3. Subcase B: kv.get fails persistently throughout service2.init() ->
+    //    service2 must NOT overwrite KV (zero kv.set calls)
+    const setCallsBefore = setCalls;
+    failGetCount = 10;
+    failUpstream = false;
+    nowMs += 60_000;
+    const service2 = new UsageService({
+      registry: makeRegistry(),
+      getConfig: makeConfig,
+      kv: flakyKv,
+      now: () => nowMs,
+    });
+    await service2.init();
+    const ephemeralId = service2.listResources().resources[0]!.id;
+    expect(ephemeralId).not.toBe(id1);
+    // Fetching & reconciling under kvReadFailed must still not clobber KV
+    await service2.getResource({ resourceId: ephemeralId, refresh: false });
+    service2.reconcileConfiguration();
+    await service2.dispose();
+    expect(setCalls).toBe(setCallsBefore);
+
+    // 4. Subsequent service3.init() once kv.get recovers still gets original id1 & tObs
+    failGetCount = 0;
+    failUpstream = true;
+    nowMs += 60_000;
+    const service3 = new UsageService({
+      registry: makeRegistry(),
+      getConfig: makeConfig,
+      kv: flakyKv,
+      now: () => nowMs,
+    });
+    await service3.init();
+    expect(service3.listResources().resources[0]!.id).toBe(id1);
+    const recoveredRes = await service3.getResource({
+      resourceId: id1,
+      refresh: false,
+    });
+    expect(recoveredRes.usage.status).toBe("error");
+    expect(recoveredRes.observedAt).toBe(tObs);
+    await service3.dispose();
+  });
 });
