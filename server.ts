@@ -65,15 +65,17 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
     const service = new UsageService({
       registry,
       getConfig: () => currentConfig,
+      kv: bb.storage.kv,
       now: deps.now,
       cacheTtlMs: deps.cacheTtlMs,
       refreshMinIntervalMs: deps.refreshMinIntervalMs,
     });
+    await service.init();
 
     settings.onChange((next) => {
       currentConfig = resolveGatewayConfig(next, deps.discoveryOptions);
       logWarnings(currentConfig.warnings);
-      service.invalidateConfiguration();
+      service.reconcileConfiguration();
       reportConfigurationStatus(currentConfig);
     });
 

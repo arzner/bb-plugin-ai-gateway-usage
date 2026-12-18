@@ -295,10 +295,17 @@ async function main() {
         assert.equal(resource.accountKey, null);
       }
 
+      const codexResource = listed.resources.find((r) => r.providerId === "codex");
+      const claudeResource = listed.resources.find((r) => r.providerId === "claude-code");
+      const agyResource = listed.resources.find((r) => r.providerId === "acp-antigravity");
+      assert.ok(codexResource && codexResource.id.startsWith("omniroute:codex~"));
+      assert.ok(claudeResource && claudeResource.id.startsWith("omniroute:claude-code~"));
+      assert.ok(agyResource && agyResource.id.startsWith("omniroute:acp-antigravity~"));
+
       // Codex
       const codexRes = await harness.behavior.callRpc(
         "provider-usage.v1.getResource",
-        { resourceId: "omniroute:codex", refresh: false },
+        { resourceId: codexResource.id, refresh: false },
       );
       assert.equal(codexRes.usage.status, "ok");
       assert.equal(codexRes.usage.plan, null);
@@ -317,7 +324,7 @@ async function main() {
       // Claude Code (with quota share + modelWindows)
       const claudeRes = await harness.behavior.callRpc(
         "provider-usage.v1.getResource",
-        { resourceId: "omniroute:claude-code", refresh: false },
+        { resourceId: claudeResource.id, refresh: false },
       );
       assert.equal(claudeRes.usage.status, "ok");
       assert.equal(claudeRes.usage.planLabel, "Max 5x · 7d $1.42");
@@ -331,7 +338,7 @@ async function main() {
       // Antigravity
       const agyRes = await harness.behavior.callRpc(
         "provider-usage.v1.getResource",
-        { resourceId: "omniroute:acp-antigravity", refresh: false },
+        { resourceId: agyResource.id, refresh: false },
       );
       assert.equal(agyRes.usage.status, "ok");
       assert.equal(agyRes.usage.planLabel, "Ultra · 7d $0.75");

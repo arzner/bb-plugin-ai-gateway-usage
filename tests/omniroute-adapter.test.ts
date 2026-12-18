@@ -1434,4 +1434,141 @@ describe("OmniRouteUsageAdapter", () => {
       expect(result.usage.message).toContain("/v1/me/quota/codex");
     }
   });
+
+  it("preserves secondary account's /quota window when /status has multiple accounts with different Spark readings", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex Pool Key" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                connectionId: "conn-a",
+                plan: "pro",
+                quotas: {
+                  weekly: { usedPercentage: 20, resetAt: FUTURE_7D },
+                  gpt_5_3_codex_spark_weekly: {
+                    usedPercentage: 14,
+                    resetAt: FUTURE_7D,
+                  },
+                },
+              },
+              {
+                provider: "codex",
+                connectionId: "conn-b",
+                plan: "pro",
+                quotas: {
+                  weekly: { usedPercentage: 80, resetAt: FUTURE_7D },
+                  gpt_5_3_codex_spark_weekly: {
+                    usedPercentage: 92,
+                    resetAt: FUTURE_7D,
+                  },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/codex")) {
+          return jsonResponse({
+            pools: [
+              {
+                ref: "pool-b",
+                weight: 100,
+                accounts: [
+                  {
+                    slot: 2,
+                    label: "Account 2",
+                    modelWindows: {
+                      windows: [
+                        {
+                          label: "GPT-5.3 Codex Spark Weekly (7d)",
+                          usedPercent: 92,
+                          resetAt: FUTURE_7D,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      const sparkWindows = result.usage.windows.filter((w) =>
+        w.model?.startsWith("Spark"),
+      );
+      expect(sparkWindows).toHaveLength(2);
+      expect(sparkWindows.map((w) => w.usedPercent)).toEqual([14, 92]);
+      const normalizedLabels = result.usage.windows.map((w) =>
+        computeBbNormalizedWindowLabel(w),
+      );
+      expect(new Set(normalizedLabels).size).toBe(normalizedLabels.length);
+    }
+  });
+
+  it("ignores prototype keys in limits[].window and accountQuotas.quotas without crashing", async () => {
+    const rawPayload = JSON.parse(
+      `{
+        "apiKey": { "id": "k1", "name": "Proto Test" },
+        "limits": [
+          { "source": "budget", "metric": "usd", "window": "constructor", "limit": 10, "used": 1 },
+          { "source": "budget", "metric": "usd", "window": "__proto__", "limit": 10, "used": 1 },
+          { "source": "budget", "metric": "usd", "window": "toString", "limit": 10, "used": 1 },
+          { "source": "budget", "metric": "usd", "window": "daily", "limit": 10, "used": 2 }
+        ],
+        "accountQuotas": [
+          {
+            "provider": "codex",
+            "quotas": {
+              "__proto__": { "usedPercentage": 99, "resetAt": "${FUTURE_7D}" },
+              "constructor": { "usedPercentage": 88, "resetAt": "${FUTURE_7D}" },
+              "weekly": { "usedPercentage": 25, "resetAt": "${FUTURE_7D}" }
+            }
+          }
+        ]
+      }`,
+    );
+
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse(rawPayload);
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      // Only real "weekly" quota and "daily" limit are emitted; prototype keys are ignored
+      expect(result.usage.windows.map((w) => w.label)).toEqual([
+        "Weekly limit",
+        "Key 1d",
+      ]);
+      for (const w of result.usage.windows) {
+        expect(typeof w.label).toBe("string");
+        expect(w.label).not.toContain("function");
+      }
+    }
+  });
 });

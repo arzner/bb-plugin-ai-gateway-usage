@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { isTomlTable, parseToml } from "./toml-lite.js";
+
 const MAX_LOCAL_FILE_BYTES = 64 * 1024;
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
@@ -541,7 +543,7 @@ export function readRestrictedLocalFile(
  * Parse a simple `.env` file (`KEY=VALUE`, optional `export ` prefix, single/double quotes).
  */
 export function parseDotenv(content: string): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result = Object.create(null) as Record<string, string>;
   const lines = content.split(/\r?\n/);
 
   for (const rawLine of lines) {
@@ -557,7 +559,12 @@ export function parseDotenv(content: string): Record<string, string> {
     }
 
     const key = withoutExport.slice(0, eqIndex).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ||
+      key === "__proto__" ||
+      key === "constructor" ||
+      key === "prototype"
+    ) {
       continue;
     }
 
@@ -637,88 +644,95 @@ export function parseRawKeyFile(content: string): string | undefined {
 export interface ParsedCodexBaseUrl {
   baseUrl?: string;
   invalid: boolean;
+  /** True when top-level `model_provider` was explicitly declared in `config.toml`. */
+  hasExplicitModelProvider: boolean;
 }
 
 /**
- * Extract the active `base_url` from a Codex `config.toml` file:
+ * Extract the active `base_url` from a Codex `config.toml` file using a
+ * fail-closed TOML v1.0 parser:
+ * - Any TOML syntax error or non-string active `model_provider` / `base_url`
+ *   returns `{ baseUrl: undefined, invalid: true }`.
  * - When top-level `model_provider` is declared, inspect ONLY `[model_providers.<model_provider>]`.
  *   Never fall back to top-level `base_url` or any inactive `[model_providers.*]` table.
  * - When `model_provider` is not declared, inspect ONLY top-level `base_url`.
  *   Inactive `[model_providers.*]` sections are ignored.
  */
 export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBaseUrl {
-  let currentSection = "";
-  let activeModelProvider: string | undefined;
-  let topLevelBaseUrl: string | undefined;
-  const providerBaseUrls = new Map<string, string>();
-
-  const lines = content.split(/\r?\n/);
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) {
-      continue;
-    }
-
-    const sectionMatch = /^\[([^\]]+)\]/.exec(trimmed);
-    if (sectionMatch) {
-      currentSection = sectionMatch[1]!.trim();
-      continue;
-    }
-
-    const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(trimmed);
-    if (!kvMatch) {
-      continue;
-    }
-
-    const key = kvMatch[1]!;
-    const value = parseTomlStringValue(kvMatch[2]!);
-    if (value === undefined) {
-      continue;
-    }
-
-    if (currentSection === "" && key === "model_provider") {
-      activeModelProvider = value.trim();
-      continue;
-    }
-
-    if (key !== "base_url") {
-      continue;
-    }
-
-    if (currentSection === "") {
-      topLevelBaseUrl = value;
-      continue;
-    }
-
-    const providerMatch = /^model_providers\.(.+)$/.exec(currentSection);
-    if (providerMatch) {
-      const providerKey = stripTomlQuotes(providerMatch[1]!.trim());
-      if (providerKey) {
-        providerBaseUrls.set(providerKey, value);
-      }
-    }
+  const parsed = parseToml(content);
+  if (!parsed.ok) {
+    return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
   }
 
-  const selectedRaw =
-    activeModelProvider !== undefined
-      ? providerBaseUrls.get(activeModelProvider)
-      : topLevelBaseUrl;
+  const root = parsed.value;
+  if (Object.hasOwn(root, "model_provider")) {
+    const rawProvider = root.model_provider;
+    if (typeof rawProvider !== "string") {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+    const activeProvider = rawProvider.trim();
+    if (activeProvider.length === 0) {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
 
-  if (selectedRaw === undefined) {
-    return { baseUrl: undefined, invalid: false };
+    if (!Object.hasOwn(root, "model_providers")) {
+      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
+    }
+
+    const providersTable = root.model_providers;
+    if (!isTomlTable(providersTable)) {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+
+    if (!Object.hasOwn(providersTable, activeProvider)) {
+      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
+    }
+
+    const activeTable = providersTable[activeProvider];
+    if (!isTomlTable(activeTable)) {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+
+    if (!Object.hasOwn(activeTable, "base_url")) {
+      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
+    }
+
+    const rawBaseUrl = activeTable.base_url;
+    if (typeof rawBaseUrl !== "string") {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+
+    const trimmed = rawBaseUrl.trim();
+    if (trimmed.length === 0) {
+      return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: true };
+    }
+
+    const normalized = normalizeGatewayBaseUrl(trimmed);
+    if (normalized === null) {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+    return { baseUrl: normalized, invalid: false, hasExplicitModelProvider: true };
   }
 
-  const trimmedSelected = selectedRaw.trim();
-  if (trimmedSelected.length === 0) {
-    return { baseUrl: undefined, invalid: false };
+  if (!Object.hasOwn(root, "base_url")) {
+    return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: false };
   }
 
-  const normalized = normalizeGatewayBaseUrl(trimmedSelected);
+  const rawTopLevel = root.base_url;
+  if (typeof rawTopLevel !== "string") {
+    return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
+  }
+
+  const trimmed = rawTopLevel.trim();
+  if (trimmed.length === 0) {
+    return { baseUrl: undefined, invalid: false, hasExplicitModelProvider: false };
+  }
+
+  const normalized = normalizeGatewayBaseUrl(trimmed);
   if (normalized === null) {
-    return { baseUrl: undefined, invalid: true };
+    return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: false };
   }
-
-  return { baseUrl: normalized, invalid: false };
+  return { baseUrl: normalized, invalid: false, hasExplicitModelProvider: false };
 }
 
 /**
@@ -726,32 +740,6 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
  */
 export function parseCodexConfigBaseUrl(content: string): string | undefined {
   return parseCodexConfigBaseUrlDetailed(content).baseUrl;
-}
-
-function stripTomlQuotes(raw: string): string {
-  if ((raw.startsWith("\"") && raw.endsWith("\"")) || (raw.startsWith("'") && raw.endsWith("'"))) {
-    return raw.slice(1, -1);
-  }
-  return raw;
-}
-
-function parseTomlStringValue(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("\"")) {
-    const closing = findClosingQuote(trimmed, "\"");
-    if (closing === -1) {
-      return undefined;
-    }
-    return unescapeDoubleQuoted(trimmed.slice(1, closing));
-  }
-  if (trimmed.startsWith("'")) {
-    const closing = trimmed.indexOf("'", 1);
-    if (closing === -1) {
-      return undefined;
-    }
-    return trimmed.slice(1, closing);
-  }
-  return undefined;
 }
 
 interface CandidateUrlResolution {
@@ -794,6 +782,7 @@ function finalizeProviderUrlState(
   direct: CandidateUrlResolution,
   sharedHostUrl: string | undefined,
   hostUrlsAmbiguous: boolean,
+  allowSharedFallback = true,
 ): DiscoveredProviderUrlState {
   if (direct.conflict) {
     return { baseUrl: undefined, tainted: true, reason: "conflict" };
@@ -803,6 +792,11 @@ function finalizeProviderUrlState(
   }
   if (direct.baseUrl !== undefined) {
     return { baseUrl: direct.baseUrl, tainted: false };
+  }
+  if (!allowSharedFallback) {
+    return sharedHostUrl !== undefined || hostUrlsAmbiguous
+      ? { baseUrl: undefined, tainted: true, reason: "ambiguous_host" }
+      : { baseUrl: undefined, tainted: false };
   }
   if (!hostUrlsAmbiguous && sharedHostUrl !== undefined) {
     return { baseUrl: sharedHostUrl, tainted: false };
@@ -826,10 +820,11 @@ export function discoverLocalOmniRoute(
   const expectedUid = options.expectedUid;
   const warnings: string[] = [];
 
-  let envVars: Record<string, string> = {};
+  let envVars: Record<string, string> = Object.create(null) as Record<string, string>;
   let codexKey: string | undefined;
   let claudeKey: string | undefined;
   let antigravityKey: string | undefined;
+  let runtimeEnvRejected = false;
 
   const runtimeEnvPath = path.join(homeDir, ".config", "bb", "omniroute-runtime.env");
   const runtimeEnv = readRestrictedLocalFile(runtimeEnvPath, {
@@ -841,7 +836,11 @@ export function discoverLocalOmniRoute(
     codexKey = nonEmptyString(envVars.OMNIROUTE_API_KEY);
     antigravityKey = nonEmptyString(envVars.GEMINI_API_KEY);
   } else if (runtimeEnv.reason !== "missing") {
+    runtimeEnvRejected = true;
     warnings.push(runtimeEnv.message);
+    warnings.push(
+      "Disabled auto-discovered local OmniRoute keys because ~/.config/bb/omniroute-runtime.env failed security checks.",
+    );
   }
 
   const claudeKeyPath = path.join(homeDir, ".config", "bb", "omniroute-claude.key");
@@ -857,7 +856,11 @@ export function discoverLocalOmniRoute(
 
   // Always inspect ~/.codex/config.toml so Codex's configured gateway URL is never
   // silently shadowed by another provider's URL from omniroute-runtime.env.
-  let codexToml: ParsedCodexBaseUrl = { baseUrl: undefined, invalid: false };
+  let codexToml: ParsedCodexBaseUrl = {
+    baseUrl: undefined,
+    invalid: false,
+    hasExplicitModelProvider: false,
+  };
   let codexConfigInvalid = false;
   const codexConfigPath = path.join(homeDir, ".codex", "config.toml");
   const codexConfig = readRestrictedLocalFile(codexConfigPath, {
@@ -868,11 +871,30 @@ export function discoverLocalOmniRoute(
   if (codexConfig.ok) {
     codexToml = parseCodexConfigBaseUrlDetailed(codexConfig.content);
     if (codexToml.invalid) {
-      warnings.push("Ignored invalid active base_url in ~/.codex/config.toml.");
+      warnings.push("Ignored invalid or unparseable ~/.codex/config.toml.");
     }
   } else if (codexConfig.reason !== "missing") {
     codexConfigInvalid = true;
     warnings.push(codexConfig.message);
+  }
+
+  // Fail closed across all auto-discovered keys when omniroute-runtime.env exists
+  // on disk but failed integrity/permission checks: we cannot know which gateway
+  // origins it declared, so no discovered key may fall back to another file or URL.
+  if (runtimeEnvRejected) {
+    return {
+      baseUrl: undefined,
+      hostUrlsAmbiguous: true,
+      providerUrls: {
+        codex: { baseUrl: undefined, tainted: true, reason: "invalid" },
+        claude: { baseUrl: undefined, tainted: true, reason: "invalid" },
+        antigravity: { baseUrl: undefined, tainted: true, reason: "invalid" },
+      },
+      codexKey,
+      claudeKey,
+      antigravityKey,
+      warnings,
+    };
   }
 
   const directAntigravity = resolveCandidateUrls([
@@ -906,11 +928,20 @@ export function discoverLocalOmniRoute(
   const hostUrlsAmbiguous = hostAll.conflict || anyInvalid;
   const sharedHostUrl = !hostUrlsAmbiguous ? hostAll.baseUrl : undefined;
 
+  // If ~/.codex/config.toml explicitly selected a model_provider whose table defines
+  // no base_url (e.g. built-in OpenAI), do not inherit another provider's URL.
+  const allowCodexSharedFallback = !codexToml.hasExplicitModelProvider;
+
   return {
     baseUrl: sharedHostUrl,
     hostUrlsAmbiguous,
     providerUrls: {
-      codex: finalizeProviderUrlState(directCodex, sharedHostUrl, hostUrlsAmbiguous),
+      codex: finalizeProviderUrlState(
+        directCodex,
+        sharedHostUrl,
+        hostUrlsAmbiguous,
+        allowCodexSharedFallback,
+      ),
       claude: finalizeProviderUrlState(directClaude, sharedHostUrl, hostUrlsAmbiguous),
       antigravity: finalizeProviderUrlState(
         directAntigravity,

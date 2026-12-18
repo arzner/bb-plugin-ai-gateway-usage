@@ -21,10 +21,10 @@ The `ai-gateway-usage` plugin integrates AI gateway subscription quota windows, 
 Inspect or update settings with `bb plugin config ai-gateway-usage`:
 
 - `sourceLabel` (string, default `"AI Gateway"`): Label shown in the top-right source picker of BB's **Provider usage** card.
-- `autoDiscoverLocalOmniRoute` (boolean, default `true`): Reads standard `0600` local runtime files on the BB server host when explicit settings are blank:
-  - `~/.config/bb/omniroute-runtime.env` (`OMNIROUTE_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL`)
-  - `~/.config/bb/omniroute-claude.key` (single-line raw virtual key)
-  - `~/.codex/config.toml` (`base_url` fallback only)
+- `autoDiscoverLocalOmniRoute` (boolean, default `true`): Inspects standard local runtime files on the BB server host for per-provider URL attribution and conflict detection when explicit settings are blank:
+  - `~/.config/bb/omniroute-runtime.env` (`0600` strict: `OMNIROUTE_API_KEY`, `GEMINI_API_KEY`, `OMNIROUTE_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`)
+  - `~/.config/bb/omniroute-claude.key` (`0600` strict: single-line raw virtual key)
+  - `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked; parsed with a fail-closed TOML v1.0 parser for Codex's active `base_url`)
 - `omnirouteBaseUrl` (string, default `""`): Gateway base URL (`https://gateway.example.com`); trailing `/v1`, `/api/v1`, or `/v1beta` segments are stripped automatically. Embedded URL credentials are rejected.
 - `omnirouteCodexKey` (secret string): OmniRoute virtual key for OpenAI Codex (`codex`).
 - `omnirouteClaudeKey` (secret string): OmniRoute virtual key for Anthropic Claude Code (`claude-code`).

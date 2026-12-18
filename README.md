@@ -68,11 +68,11 @@ Explicit BB settings always take precedence over auto-discovered values.
 
 When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server user's home directory without following symlinks on either the file or any parent directory:
 
-- `~/.config/bb/omniroute-runtime.env` (must be owned by the current UID and mode `0600` or `0400`): reads `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), and gateway URL from `OMNIROUTE_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
+- `~/.config/bb/omniroute-runtime.env` (must be owned by the current UID and mode `0600` or `0400`): reads `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), and gateway URLs from `OMNIROUTE_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
 - `~/.config/bb/omniroute-claude.key` (must be owned by the current UID and mode `0600` or `0400`): reads a single-line raw virtual key for `claude-code`.
-- `~/.codex/config.toml` (non-secret fallback, symlink and UID checked): extracts `base_url` if no base URL was configured or discovered from `omniroute-runtime.env`.
+- `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked): parses the active `base_url` with a fail-closed TOML v1.0 parser so per-provider gateway attribution and cross-provider origin conflicts are always enforced.
 
-Files with permissions wider than `0600` (such as `0644`) or symlinks are skipped and logged as warnings in `bb plugin logs ai-gateway-usage`.
+Files with permissions wider than `0600` (such as `0644` for secret files or group/world-writable `config.toml`), symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
 
 ## Architecture & Specification
 

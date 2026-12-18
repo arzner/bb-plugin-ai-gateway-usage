@@ -3,10 +3,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createGatewayUsagePlugin } from "../server.js";
 import { OmniRouteUsageAdapter } from "../src/adapters/omniroute.js";
 import { GatewayAdapterRegistry } from "../src/adapters/registry.js";
-import type {
-  providerUsageV1Contract,
-  UsageResource,
-} from "../src/contract.js";
+import type { providerUsageV1Contract } from "../src/contract.js";
 import { UsageService } from "../src/usage-service.js";
 import type { z } from "zod";
 
@@ -51,6 +48,21 @@ function okCodexStatus(usedPercent = 42, weeklyUsd = 1.25): Response {
       headers: { "content-type": "application/json" },
     },
   );
+}
+
+async function listFirstResourceId(
+  callRpc: (method: string, input?: unknown) => Promise<unknown>,
+  providerId = "codex",
+): Promise<string> {
+  const list = (await callRpc(
+    "provider-usage.v1.listResources",
+    {},
+  )) as ListResourcesOutput;
+  const match = list.resources.find((r) => r.providerId === providerId);
+  if (!match) {
+    throw new Error(`No resource found for providerId "${providerId}"`);
+  }
+  return match.id;
 }
 
 describe("AI Gateway Usage plugin server integration", () => {
@@ -121,20 +133,18 @@ describe("AI Gateway Usage plugin server integration", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(list.label).toBe("AI Gateway");
-    expect(list.resources).toEqual<UsageResource[]>([
-      {
-        accountKey: null,
-        id: "omniroute:codex",
-        providerId: "codex",
-        label: "Codex (OmniRoute)",
-        scope: { kind: "shared" },
-      },
-    ]);
+    expect(list.resources).toHaveLength(1);
+    const codexResource = list.resources[0]!;
+    expect(codexResource.id).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(codexResource.accountKey).toBeNull();
+    expect(codexResource.providerId).toBe("codex");
+    expect(codexResource.label).toBe("Codex (OmniRoute)");
+    expect(codexResource.scope).toEqual({ kind: "shared" });
 
     const resource = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
       {
-        resourceId: "omniroute:codex",
+        resourceId: codexResource.id,
         refresh: false,
       },
     )) as GetResourceOutput;
@@ -143,10 +153,12 @@ describe("AI Gateway Usage plugin server integration", () => {
     expect(resource.usage.status).toBe("ok");
     expect(resource.usage.planLabel).toBe("Prolite · 7d $0.45");
 
-    // Verify secret never leaks in responses or log entries
+    // Verify secret never leaks in responses, KV storage, or log entries
+    const kvState = await bb.storage.kv.get("resource-bindings.v1");
     const serialized = JSON.stringify({
       list,
       resource,
+      kvState,
       logs: harness.inspection.logEntries,
     });
     expect(serialized).not.toContain(secretKey);
@@ -185,10 +197,12 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => nowMs,
     })(bb);
 
+    const initialId = await listFirstResourceId(harness.behavior.callRpc);
+
     // 1. Initial fetch
     const first = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: false },
+      { resourceId: initialId, refresh: false },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(1);
     expect(first.observedAt).toBe(nowMs);
@@ -197,7 +211,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     nowMs += 30_000;
     const cached = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: false },
+      { resourceId: initialId, refresh: false },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(1);
     expect(cached.observedAt).toBe(first.observedAt);
@@ -206,7 +220,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     const secondRefreshTime = nowMs;
     const refreshed = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: initialId, refresh: true },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(2);
     expect(refreshed.observedAt).toBe(secondRefreshTime);
@@ -215,7 +229,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     nowMs += 2_000;
     const burstBlocked = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: initialId, refresh: true },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(2);
     expect(burstBlocked.observedAt).toBe(secondRefreshTime);
@@ -225,13 +239,13 @@ describe("AI Gateway Usage plugin server integration", () => {
     nextFailure = true;
     const errored = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: initialId, refresh: true },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(3);
     expect(errored.usage.status).toBe("error");
     expect(errored.observedAt).toBe(secondRefreshTime);
 
-    // 6. Changing settings rotates the opaque public resource ID, clears cache, and fetches fresh data
+    // 6. Rotating key issues a brand-new opaque public resource ID, clears cache, and fetches fresh data
     nextFailure = false;
     nowMs += 1_000;
     await harness.behavior.setSettings({
@@ -243,13 +257,14 @@ describe("AI Gateway Usage plugin server integration", () => {
     )) as ListResourcesOutput;
     expect(listAfterRotate.resources).toHaveLength(1);
     const rotatedId = listAfterRotate.resources[0]!.id;
-    expect(rotatedId).toBe("omniroute:codex:r2");
+    expect(rotatedId).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(rotatedId).not.toBe(initialId);
     expect(rotatedId).not.toContain("sk-codex-rotated");
 
     // Old resource ID now returns not_found so BB's consumer cache evicts the previous account
     await expect(
       harness.behavior.callRpc("provider-usage.v1.getResource", {
-        resourceId: "omniroute:codex",
+        resourceId: initialId,
         refresh: false,
       }),
     ).rejects.toMatchObject({ code: "not_found" });
@@ -296,16 +311,18 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => Date.parse("2026-12-17T22:00:00.000Z"),
     })(bb);
 
+    const codexId = await listFirstResourceId(harness.behavior.callRpc);
+
     const p1 = harness.behavior.callRpc("provider-usage.v1.getResource", {
-      resourceId: "omniroute:codex",
+      resourceId: codexId,
       refresh: true,
     });
     const p2 = harness.behavior.callRpc("provider-usage.v1.getResource", {
-      resourceId: "omniroute:codex",
+      resourceId: codexId,
       refresh: true,
     });
     const p3 = harness.behavior.callRpc("provider-usage.v1.getResource", {
-      resourceId: "omniroute:codex",
+      resourceId: codexId,
       refresh: false,
     });
 
@@ -353,6 +370,8 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => Date.parse("2026-12-17T22:00:00.000Z"),
     })(bb);
 
+    const codexId = await listFirstResourceId(harness.behavior.callRpc);
+
     // Unknown resourceId -> refusal code "not_found"
     await expect(
       harness.behavior.callRpc("provider-usage.v1.getResource", {
@@ -366,7 +385,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     // Trigger an in-flight call and dispose the plugin
     const pendingCall = harness.behavior
       .callRpc("provider-usage.v1.getResource", {
-        resourceId: "omniroute:codex",
+        resourceId: codexId,
         refresh: true,
       })
       .catch(() => null);
@@ -427,9 +446,11 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => Date.parse("2026-12-17T22:00:00.000Z"),
     })(bb);
 
+    const oldId = await listFirstResourceId(harness.behavior.callRpc);
+
     const oldCall = harness.behavior
       .callRpc("provider-usage.v1.getResource", {
-        resourceId: "omniroute:codex",
+        resourceId: oldId,
         refresh: true,
       })
       .catch(() => null);
@@ -446,16 +467,14 @@ describe("AI Gateway Usage plugin server integration", () => {
     releaseOldFetch();
     await oldCall;
 
-    const listAfter = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listAfter.resources.map((r) => r.id)).toEqual(["omniroute:codex:r2"]);
+    const newId = await listFirstResourceId(harness.behavior.callRpc);
+    expect(newId).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(newId).not.toBe(oldId);
 
     // Old resource ID must be rejected as not_found
     await expect(
       harness.behavior.callRpc("provider-usage.v1.getResource", {
-        resourceId: "omniroute:codex",
+        resourceId: oldId,
         refresh: false,
       }),
     ).rejects.toMatchObject({ code: "not_found" });
@@ -463,7 +482,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     const newResult = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
       {
-        resourceId: "omniroute:codex:r2",
+        resourceId: newId,
         refresh: false,
       },
     )) as GetResourceOutput;
@@ -536,10 +555,12 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => nowMs,
     })(bb);
 
+    const codexId = await listFirstResourceId(harness.behavior.callRpc);
+
     // 401 -> observedAt is null
     const r401 = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(r401.usage.status).toBe("unauthenticated");
     expect(r401.observedAt).toBeNull();
@@ -549,7 +570,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     mode = "502";
     const r502After401 = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(r502After401.usage.status).toBe("error");
     expect(r502After401.observedAt).toBeNull();
@@ -560,7 +581,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     mode = "ok";
     const rOk = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(rOk.usage.status).toBe("ok");
     expect(rOk.observedAt).toBe(t1);
@@ -570,7 +591,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     mode = "401";
     const r401AfterOk = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(r401AfterOk.usage.status).toBe("unauthenticated");
     expect(r401AfterOk.observedAt).toBe(t1);
@@ -580,7 +601,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     mode = "502";
     const r502AfterOk = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(r502AfterOk.usage.status).toBe("error");
     expect(r502AfterOk.observedAt).toBe(t1);
@@ -632,9 +653,11 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => nowMs,
     })(bb);
 
+    const codexId = await listFirstResourceId(harness.behavior.callRpc);
+
     const first = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: false },
+      { resourceId: codexId, refresh: false },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(1);
     expect(first.usage.status).toBe("ok");
@@ -646,7 +669,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     nowMs += 4_000;
     const antiBurstHit = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(1);
     if (antiBurstHit.usage.status === "ok") {
@@ -657,7 +680,7 @@ describe("AI Gateway Usage plugin server integration", () => {
     // refresh: false must notice earliestResetAtMs elapsed and re-fetch despite 60s TTL
     const afterReset = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: false },
+      { resourceId: codexId, refresh: false },
     )) as GetResourceOutput;
     expect(fetchCount).toBe(2);
     if (afterReset.usage.status === "ok") {
@@ -705,15 +728,17 @@ describe("AI Gateway Usage plugin server integration", () => {
       now: () => Date.parse("2026-12-17T22:00:00.000Z"),
     });
 
+    const codexId = service.listResources().resources[0]!.id;
+
     const caller1 = new AbortController();
     const caller2 = new AbortController();
 
     const p1 = service.getResource(
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
       caller1.signal,
     );
     const p2 = service.getResource(
-      { resourceId: "omniroute:codex", refresh: true },
+      { resourceId: codexId, refresh: true },
       caller2.signal,
     );
 
@@ -728,16 +753,24 @@ describe("AI Gateway Usage plugin server integration", () => {
     service.dispose();
   });
 
-  it("rotates opaque public resource IDs on account/gateway change so BB evicts Account A cache when Account B fails with 502", async () => {
+  it("persists opaque CSPRNG resourceId across plugin reloads, rotates on key change across reloads, and preserves cache/observedAt on sourceLabel-only updates", async () => {
+    let nowMs = Date.parse("2026-12-17T22:00:00.000Z");
     const keyA = "sk-account-a-secret";
     const keyB = "sk-account-b-secret";
+    let failKeyA = false;
+    let statusCalls = 0;
+
     const fetchMock = vi.fn(
       async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
         const headers = new Headers(init?.headers);
         const auth = headers.get("authorization") ?? "";
         if (url.endsWith("/v1/me/status")) {
+          statusCalls += 1;
           if (auth === `Bearer ${keyA}`) {
+            if (failKeyA) {
+              return new Response("Bad Gateway", { status: 502 });
+            }
             return okCodexStatus(12, 0.12);
           }
           if (auth === `Bearer ${keyB}`) {
@@ -747,6 +780,9 @@ describe("AI Gateway Usage plugin server integration", () => {
         return new Response("Not Found", { status: 404 });
       },
     );
+
+    // Simulated BB consumer cache keyed by (pluginId, resource.id)
+    const bbConsumerCache = new Map<string, GetResourceOutput>();
 
     const { bb, harness } = createFakePluginHost({
       pluginId: "ai-gateway-usage",
@@ -758,81 +794,115 @@ describe("AI Gateway Usage plugin server integration", () => {
       },
     });
 
-    await createGatewayUsagePlugin({
+    const pluginFactory = createGatewayUsagePlugin({
       fetchImpl: fetchMock,
-      now: () => Date.parse("2026-12-17T22:00:00.000Z"),
-    })(bb);
+      now: () => nowMs,
+    });
+    await pluginFactory(bb);
 
-    // 1. Account A succeeds at 12% under initial ID "omniroute:codex"
-    const listA = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listA.resources.map((r) => r.id)).toEqual(["omniroute:codex"]);
+    // 1. Instance 1 loads with Key A -> succeeds at 12%
+    const idA1 = await listFirstResourceId(harness.behavior.callRpc);
+    expect(idA1).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(idA1).not.toContain(keyA);
 
+    const t1 = nowMs;
     const resA = (await harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex", refresh: false },
+      { resourceId: idA1, refresh: false },
     )) as GetResourceOutput;
     expect(resA.usage.status).toBe("ok");
-    if (resA.usage.status === "ok") {
-      expect(resA.usage.windows[0]?.usedPercent).toBe(12);
+    expect(resA.observedAt).toBe(t1);
+    bbConsumerCache.set(idA1, resA);
+
+    // 2. Changing ONLY sourceLabel keeps the same resourceId, keeps cached measurement,
+    //    and preserves lastObservedAt even when a subsequent refresh returns 502
+    nowMs += 10_000;
+    await harness.behavior.setSettings({ sourceLabel: "Custom Gateway Label" });
+    const listAfterLabelChange = (await harness.behavior.callRpc(
+      "provider-usage.v1.listResources",
+      {},
+    )) as ListResourcesOutput;
+    expect(listAfterLabelChange.label).toBe("Custom Gateway Label");
+    expect(listAfterLabelChange.resources.map((r) => r.id)).toEqual([idA1]);
+
+    // Still served from TTL cache without extra fetch
+    const cachedAfterLabel = (await harness.behavior.callRpc(
+      "provider-usage.v1.getResource",
+      { resourceId: idA1, refresh: false },
+    )) as GetResourceOutput;
+    expect(statusCalls).toBe(1);
+    expect(cachedAfterLabel.observedAt).toBe(t1);
+
+    // Expire TTL and fail Key A with 502 -> observedAt still preserves t1
+    nowMs += 70_000;
+    failKeyA = true;
+    const failedAfterLabel = (await harness.behavior.callRpc(
+      "provider-usage.v1.getResource",
+      { resourceId: idA1, refresh: false },
+    )) as GetResourceOutput;
+    expect(statusCalls).toBe(2);
+    expect(failedAfterLabel.usage.status).toBe("error");
+    expect(failedAfterLabel.observedAt).toBe(t1);
+
+    // 3. Reload plugin with the SAME Key A -> persisted KV keeps exact same resourceId & lastObservedAt
+    const reloadedSame = await harness.lifecycle.reload(pluginFactory);
+    const idA2 = await listFirstResourceId(reloadedSame.harness.behavior.callRpc);
+    expect(idA2).toBe(idA1);
+
+    // Even right after reload, if Key A fails with 502, persisted lastObservedAt (t1) is preserved
+    const failedAfterReload = (await reloadedSame.harness.behavior.callRpc(
+      "provider-usage.v1.getResource",
+      { resourceId: idA2, refresh: false },
+    )) as GetResourceOutput;
+    expect(failedAfterReload.usage.status).toBe("error");
+    expect(failedAfterReload.observedAt).toBe(t1);
+
+    // 4. Rotate to Key B (returns 502) and reload plugin -> brand-new never-reused resourceId
+    await reloadedSame.harness.behavior.setSettings({ omnirouteCodexKey: keyB });
+    const reloadedKeyB = await reloadedSame.harness.lifecycle.reload(pluginFactory);
+
+    const listB = (await reloadedKeyB.harness.behavior.callRpc(
+      "provider-usage.v1.listResources",
+      {},
+    )) as ListResourcesOutput;
+    expect(listB.resources).toHaveLength(1);
+    const idB = listB.resources[0]!.id;
+    expect(idB).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(idB).not.toBe(idA1);
+    expect(idB).not.toContain(keyB);
+
+    // Consumer evicts any ID not present in listResources -> Account A's 12% is gone
+    for (const cachedId of [...bbConsumerCache.keys()]) {
+      if (!listB.resources.some((r) => r.id === cachedId)) {
+        bbConsumerCache.delete(cachedId);
+      }
     }
+    expect(bbConsumerCache.has(idA1)).toBe(false);
 
-    // 2. Changing sourceLabel alone does NOT rotate the target resource ID
-    await harness.behavior.setSettings({ sourceLabel: "Custom Label" });
-    const listSame = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listSame.label).toBe("Custom Label");
-    expect(listSame.resources.map((r) => r.id)).toEqual(["omniroute:codex"]);
-
-    // 3. Rotate to Account B (whose fetch fails with 502)
-    await harness.behavior.setSettings({ omnirouteCodexKey: keyB });
-    const listB = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listB.resources.map((r) => r.id)).toEqual(["omniroute:codex:r2"]);
-    expect(listB.resources[0]?.id).not.toContain(keyB);
-
-    // Old ID from Account A is gone -> not_found triggers eviction in BB consumer
+    // Old resource ID from Account A returns not_found
     await expect(
-      harness.behavior.callRpc("provider-usage.v1.getResource", {
-        resourceId: "omniroute:codex",
+      reloadedKeyB.harness.behavior.callRpc("provider-usage.v1.getResource", {
+        resourceId: idA1,
         refresh: false,
       }),
     ).rejects.toMatchObject({ code: "not_found" });
 
-    // New ID for Account B returns error with observedAt: null (never Account A's 12% or timestamp)
-    const resB = (await harness.behavior.callRpc(
+    // Account B returns error with observedAt: null (never Account A's 12% or timestamp)
+    const resB = (await reloadedKeyB.harness.behavior.callRpc(
       "provider-usage.v1.getResource",
-      { resourceId: "omniroute:codex:r2", refresh: false },
+      { resourceId: idB, refresh: false },
     )) as GetResourceOutput;
     expect(resB.usage.status).toBe("error");
     expect(resB.observedAt).toBeNull();
 
-    // 4. Rotating back A -> B -> A increments revision monotonically (:r3), never reusing :r1
-    await harness.behavior.setSettings({ omnirouteCodexKey: keyA });
-    const listA2 = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listA2.resources.map((r) => r.id)).toEqual(["omniroute:codex:r3"]);
+    // 5. Rotating back A -> B -> A allocates a brand-new ID (never reusing idA1)
+    failKeyA = false;
+    await reloadedKeyB.harness.behavior.setSettings({ omnirouteCodexKey: keyA });
+    const idA3 = await listFirstResourceId(reloadedKeyB.harness.behavior.callRpc);
+    expect(idA3).toMatch(/^omniroute:codex~[0-9a-f]{12}$/);
+    expect(idA3).not.toBe(idA1);
+    expect(idA3).not.toBe(idB);
 
-    // 5. Removing and re-adding the target also increments revision (:r4)
-    await harness.behavior.setSettings({ omnirouteCodexKey: "" });
-    await harness.behavior.callRpc("provider-usage.v1.listResources", {});
-    await harness.behavior.setSettings({ omnirouteCodexKey: keyA });
-    const listReadded = (await harness.behavior.callRpc(
-      "provider-usage.v1.listResources",
-      {},
-    )) as ListResourcesOutput;
-    expect(listReadded.resources.map((r) => r.id)).toEqual([
-      "omniroute:codex:r4",
-    ]);
-
-    await harness.lifecycle.dispose();
+    await reloadedKeyB.harness.lifecycle.dispose();
   });
 });

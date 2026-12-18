@@ -15,9 +15,36 @@ export type SecretKeySettingName =
   | "omnirouteClaudeKey"
   | "omnirouteAntigravityKey";
 
+export const RESERVED_BUILTIN_TARGET_IDS: ReadonlySet<string> = new Set([
+  "omniroute:codex",
+  "omniroute:claude-code",
+  "omniroute:acp-antigravity",
+]);
+
+const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9:_-]*$/iu;
+
 const extraTargetEntrySchema = z
   .object({
-    id: z.string().min(1).max(128),
+    id: z
+      .string()
+      .min(1)
+      .max(128)
+      .superRefine((value, ctx) => {
+        if (!TARGET_ID_PATTERN.test(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              'Target id must start with an alphanumeric character and contain only letters, digits, ":", "_", or "-" (cannot contain "~" or whitespace).',
+          });
+          return;
+        }
+        if (RESERVED_BUILTIN_TARGET_IDS.has(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Target id "${value}" is reserved for built-in OmniRoute settings.`,
+          });
+        }
+      }),
     adapter: z.enum(["omniroute"]),
     providerId: z.string().min(1).max(128),
     gatewayProviderHint: z.string().min(1).max(64).optional(),
@@ -222,7 +249,10 @@ function readExtraTargetKeyFile(
   }
   if (entry.keyEnvVar) {
     const envMap = parseDotenv(read.content);
-    const value = trimNonEmpty(envMap[entry.keyEnvVar]);
+    const rawValue = Object.hasOwn(envMap, entry.keyEnvVar)
+      ? envMap[entry.keyEnvVar]
+      : undefined;
+    const value = trimNonEmpty(rawValue);
     if (!value) {
       return {
         apiKey: null,
@@ -424,6 +454,12 @@ export function resolveGatewayConfig(
         );
       } else {
         for (const entry of parsed.data) {
+          if (RESERVED_BUILTIN_TARGET_IDS.has(entry.id) || targetMap.has(entry.id)) {
+            warnings.push(
+              `Skipped target "${entry.id}": target id is reserved or already configured.`,
+            );
+            continue;
+          }
           const resolvedBaseUrl = entry.baseUrl
             ? normalizeGatewayBaseUrl(entry.baseUrl)
             : extraDefaultBaseUrl;

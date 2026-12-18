@@ -448,13 +448,24 @@ function parseModelWindowLabel(rawLabel: string): {
   return { kind, model: remainder };
 }
 
+function getOwnQuotaEntry(
+  quotas: Record<string, OmniRouteQuotaEntry>,
+  key: string,
+): OmniRouteQuotaEntry | undefined {
+  return Object.hasOwn(quotas, key) ? quotas[key] : undefined;
+}
+
+function isReservedObjectKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 function mapAntigravityQuotas(
   quotas: Record<string, OmniRouteQuotaEntry>,
   nowMs: number,
 ): UsageWindow[] {
   const windows: UsageWindow[] = [];
 
-  const geminiSession = quotas["gemini_session"];
+  const geminiSession = getOwnQuotaEntry(quotas, "gemini_session");
   if (geminiSession) {
     const used = resolveQuotaUsedPercent(geminiSession);
     if (used !== null) {
@@ -470,7 +481,7 @@ function mapAntigravityQuotas(
     }
   }
 
-  const geminiWeekly = quotas["gemini_weekly"];
+  const geminiWeekly = getOwnQuotaEntry(quotas, "gemini_weekly");
   if (geminiWeekly) {
     const used = resolveQuotaUsedPercent(geminiWeekly);
     if (used !== null) {
@@ -486,7 +497,7 @@ function mapAntigravityQuotas(
     }
   }
 
-  const claudeGptSession = quotas["claude_gpt_session"];
+  const claudeGptSession = getOwnQuotaEntry(quotas, "claude_gpt_session");
   const claudeGptSessionUsed = claudeGptSession
     ? resolveQuotaUsedPercent(claudeGptSession)
     : null;
@@ -504,6 +515,9 @@ function mapAntigravityQuotas(
     let maxUsed: number | null = null;
     let earliestFutureResetMs: number | null = null;
     for (const [key, entry] of Object.entries(quotas)) {
+      if (isReservedObjectKey(key)) {
+        continue;
+      }
       const lower = key.toLowerCase();
       if (!lower.startsWith("claude-")) {
         continue;
@@ -544,7 +558,7 @@ function mapAntigravityQuotas(
     }
   }
 
-  const claudeGptWeekly = quotas["claude_gpt_weekly"];
+  const claudeGptWeekly = getOwnQuotaEntry(quotas, "claude_gpt_weekly");
   if (claudeGptWeekly) {
     const used = resolveQuotaUsedPercent(claudeGptWeekly);
     if (used !== null) {
@@ -570,14 +584,14 @@ function mapClaudeQuotas(
   const windows: UsageWindow[] = [];
   const handled = new Set<string>();
 
-  const sessionKey = ["session (5h)", "session", "5h"].find(
-    (key) => quotas[key] !== undefined,
+  const sessionKey = ["session (5h)", "session", "5h"].find((key) =>
+    Object.hasOwn(quotas, key),
   );
   if (sessionKey) {
-    const entry = quotas[sessionKey]!;
+    const entry = getOwnQuotaEntry(quotas, sessionKey);
     handled.add(sessionKey);
-    const used = resolveQuotaUsedPercent(entry);
-    if (used !== null) {
+    const used = entry ? resolveQuotaUsedPercent(entry) : null;
+    if (entry && used !== null) {
       windows.push(
         makeStandardWindow(
           "session_5h",
@@ -590,14 +604,14 @@ function mapClaudeQuotas(
     }
   }
 
-  const weeklyKey = ["weekly (7d)", "weekly", "7d"].find(
-    (key) => quotas[key] !== undefined,
+  const weeklyKey = ["weekly (7d)", "weekly", "7d"].find((key) =>
+    Object.hasOwn(quotas, key),
   );
   if (weeklyKey) {
-    const entry = quotas[weeklyKey]!;
+    const entry = getOwnQuotaEntry(quotas, weeklyKey);
     handled.add(weeklyKey);
-    const used = resolveQuotaUsedPercent(entry);
-    if (used !== null) {
+    const used = entry ? resolveQuotaUsedPercent(entry) : null;
+    if (entry && used !== null) {
       windows.push(
         makeStandardWindow(
           "weekly_7d",
@@ -611,7 +625,7 @@ function mapClaudeQuotas(
   }
 
   for (const [key, entry] of Object.entries(quotas)) {
-    if (handled.has(key)) {
+    if (handled.has(key) || isReservedObjectKey(key)) {
       continue;
     }
     const used = resolveQuotaUsedPercent(entry);
@@ -640,14 +654,14 @@ function mapCodexQuotas(
   const windows: UsageWindow[] = [];
   const handled = new Set<string>();
 
-  const sessionKey = ["session", "session (5h)", "5h"].find(
-    (key) => quotas[key] !== undefined,
+  const sessionKey = ["session", "session (5h)", "5h"].find((key) =>
+    Object.hasOwn(quotas, key),
   );
   if (sessionKey) {
-    const entry = quotas[sessionKey]!;
+    const entry = getOwnQuotaEntry(quotas, sessionKey);
     handled.add(sessionKey);
-    const used = resolveQuotaUsedPercent(entry);
-    if (used !== null) {
+    const used = entry ? resolveQuotaUsedPercent(entry) : null;
+    if (entry && used !== null) {
       windows.push(
         makeStandardWindow(
           "session_5h",
@@ -660,14 +674,14 @@ function mapCodexQuotas(
     }
   }
 
-  const weeklyKey = ["weekly", "weekly (7d)", "7d"].find(
-    (key) => quotas[key] !== undefined,
+  const weeklyKey = ["weekly", "weekly (7d)", "7d"].find((key) =>
+    Object.hasOwn(quotas, key),
   );
   if (weeklyKey) {
-    const entry = quotas[weeklyKey]!;
+    const entry = getOwnQuotaEntry(quotas, weeklyKey);
     handled.add(weeklyKey);
-    const used = resolveQuotaUsedPercent(entry);
-    if (used !== null) {
+    const used = entry ? resolveQuotaUsedPercent(entry) : null;
+    if (entry && used !== null) {
       windows.push(
         makeStandardWindow(
           "weekly_7d",
@@ -681,11 +695,11 @@ function mapCodexQuotas(
   }
 
   const hasCodeReviewWeekly = Object.keys(quotas).some(
-    (key) => key.trim().toLowerCase() === "code_review_weekly",
+    (key) => !isReservedObjectKey(key) && key.trim().toLowerCase() === "code_review_weekly",
   );
 
   for (const [key, entry] of Object.entries(quotas)) {
-    if (handled.has(key)) {
+    if (handled.has(key) || isReservedObjectKey(key)) {
       continue;
     }
     const used = resolveQuotaUsedPercent(entry);
@@ -802,6 +816,9 @@ function mapAccountQuotaWindows(
   } else {
     rawWindows = [];
     for (const [key, entry] of Object.entries(quotas)) {
+      if (isReservedObjectKey(key)) {
+        continue;
+      }
       const used = resolveQuotaUsedPercent(entry);
       if (used === null) {
         continue;
@@ -910,12 +927,14 @@ function extractQuotaEnrichmentWindows(
   quotaResponse: OmniRouteQuotaResponse,
   existingWindows: UsageWindow[],
   nowMs: number,
+  matchingStatusAccountCount: number,
 ): UsageWindow[] {
   const added: UsageWindow[] = [];
   const existingIds = new Set(existingWindows.map((window) => window.id));
 
   const modelCandidates: RawModelWindowCandidate[] = [];
   const shareCandidates: RawShareCandidate[] = [];
+  let totalQuotaAccounts = 0;
 
   for (let poolIndex = 0; poolIndex < quotaResponse.pools.length; poolIndex += 1) {
     const pool = quotaResponse.pools[poolIndex]!;
@@ -929,6 +948,7 @@ function extractQuotaEnrichmentWindows(
       `P${poolIndex + 1}`;
 
     const accounts = pool.accounts ?? [];
+    totalQuotaAccounts += accounts.length;
     for (let accountIndex = 0; accountIndex < accounts.length; accountIndex += 1) {
       const account = accounts[accountIndex]!;
       const accountSlot = account.slot ?? accountIndex + 1;
@@ -1013,8 +1033,12 @@ function extractQuotaEnrichmentWindows(
     }
   }
 
-  // Suppress at most ONE matching candidate per existing /v1/me/status window so
-  // additional accounts in multi-account pools are never dropped.
+  // Only suppress a /v1/me/quota candidate as a duplicate of /v1/me/status's
+  // primaryAccount window when identity is unambiguous: either the key only has
+  // one upstream account across both endpoints, OR the measurement itself matches
+  // the primary account's reading (within 1% and identical resetsAt).
+  const isSingleUpstreamAccount =
+    matchingStatusAccountCount <= 1 && totalQuotaAccounts <= 1;
   const suppressedIndices = new Set<number>();
   for (const existing of existingWindows) {
     let bestIndex = -1;
@@ -1027,8 +1051,16 @@ function extractQuotaEnrichmentWindows(
       if (!modelCandidateMatchesExisting(candidate, existing)) {
         continue;
       }
+      const measurementMatches =
+        Math.abs(candidate.usedPercent - existing.usedPercent) <= 1 &&
+        candidate.resetsAt === existing.resetsAt;
+      if (!isSingleUpstreamAccount && !measurementMatches) {
+        continue;
+      }
       let score = 1;
       if (candidate.usedPercent === existing.usedPercent) {
+        score += 3;
+      } else if (Math.abs(candidate.usedPercent - existing.usedPercent) <= 1) {
         score += 2;
       }
       if (candidate.resetsAt === existing.resetsAt) {
@@ -1164,11 +1196,11 @@ function extractQuotaEnrichmentWindows(
   return added;
 }
 
-const LIMIT_WINDOW_LABELS: Readonly<Record<string, string>> = {
-  daily: "Key 1d",
-  weekly: "Key 7d",
-  monthly: "Key 30d",
-};
+const LIMIT_WINDOW_LABELS: ReadonlyMap<string, string> = new Map<string, string>([
+  ["daily", "Key 1d"],
+  ["weekly", "Key 7d"],
+  ["monthly", "Key 30d"],
+]);
 
 function metricSuffix(
   metric: string,
@@ -1241,7 +1273,7 @@ function mapKeyLimits(
 
   const eligible = limits.filter((entry) => {
     const windowKey = entry.window.trim().toLowerCase();
-    return windowKey !== "minute" && windowKey in LIMIT_WINDOW_LABELS;
+    return windowKey !== "minute" && LIMIT_WINDOW_LABELS.has(windowKey);
   });
 
   const windowCounts = new Map<string, number>();
@@ -1261,7 +1293,7 @@ function mapKeyLimits(
     const entry = eligible[index]!;
     const windowKey = entry.window.trim().toLowerCase();
     const metricKey = entry.metric.trim().toLowerCase();
-    const baseLabel = LIMIT_WINDOW_LABELS[windowKey]!;
+    const baseLabel = LIMIT_WINDOW_LABELS.get(windowKey)!;
     const hasMultipleInWindow = (windowCounts.get(windowKey) ?? 0) > 1;
     const hasDuplicateMetric =
       (windowMetricCounts.get(`${windowKey}:${metricKey}`) ?? 0) > 1;
@@ -1731,6 +1763,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
       target.gatewayProviderHint ?? target.providerId,
     );
     const primaryAccount = selectPrimaryAccount(status, expectedProvider);
+    const matchingStatusAccountCount =
+      expectedProvider === "other"
+        ? (status.accountQuotas?.length ?? 0)
+        : (status.accountQuotas?.filter(
+            (account) => canonicalizeProvider(account.provider) === expectedProvider,
+          ).length ?? 0);
     const weeklySpendUsd = extractWeeklySpendUsd(status);
     const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpendUsd);
 
@@ -1771,6 +1809,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
           quotaEnrichment.data,
           windows,
           completedNowMs,
+          matchingStatusAccountCount,
         ),
       );
     }

@@ -6,6 +6,7 @@ import {
   discoverLocalOmniRoute,
   normalizeGatewayBaseUrl,
   parseCodexConfigBaseUrl,
+  parseCodexConfigBaseUrlDetailed,
   parseDotenv,
   readRestrictedLocalFile,
 } from "../src/security/local-discovery.js";
@@ -864,5 +865,223 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     expect(
       resolvedWithExplicit.targets.some((t) => t.id === "omniroute:acp-antigravity"),
     ).toBe(false);
+  });
+
+  it("disables all auto-discovered keys when omniroute-runtime.env exists with bad permissions (0644)", () => {
+    const homeDir = makeTempDir("fake-home-env-rejected-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    // omniroute-runtime.env exists but has insecure mode 0644 (rejected)
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      "ANTHROPIC_BASE_URL=https://claude-gw.example.com/v1\n",
+    );
+    fs.chmodSync(envFile, 0o644);
+
+    // omniroute-claude.key is valid 0600
+    const claudeKeyFile = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKeyFile, "sk-claude-should-not-leak\n");
+    fs.chmodSync(claudeKeyFile, 0o600);
+
+    // ~/.codex/config.toml points to a Codex gateway
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(
+      codexToml,
+      'base_url = "https://codex-gw.example.com/v1"\n',
+    );
+    fs.chmodSync(codexToml, 0o644);
+
+    // Without explicit settings: 0 targets resolved (claude key must NOT fall back to codex-gw)
+    const resolved = resolveGatewayConfig(baseSettings(), { homeDir });
+    expect(resolved.targets).toHaveLength(0);
+    expect(
+      resolved.warnings.some((w) => w.includes("omniroute-runtime.env")),
+    ).toBe(true);
+
+    // Even with explicit omnirouteBaseUrl, discovered claude key stays blocked while runtime.env is rejected
+    const resolvedExplicitUrl = resolveGatewayConfig(
+      baseSettings({
+        omnirouteBaseUrl: "https://codex-gw.example.com",
+      }),
+      { homeDir },
+    );
+    expect(resolvedExplicitUrl.targets).toHaveLength(0);
+  });
+
+  it("parses TOML v1.0 quoted keys, quoted table headers, dotted keys, inline tables, and fails closed on syntax errors or non-string values", () => {
+    // Quoted top-level key (double & single quotes)
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        '"base_url" = "https://quoted.example.com/v1"\n',
+      ),
+    ).toEqual({
+      baseUrl: "https://quoted.example.com",
+      invalid: false,
+      hasExplicitModelProvider: false,
+    });
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        "'base_url' = 'https://single.example.com/v1'\n",
+      ),
+    ).toEqual({
+      baseUrl: "https://single.example.com",
+      invalid: false,
+      hasExplicitModelProvider: false,
+    });
+
+    // Quoted table header
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'model_provider = "omniroute"',
+          '[model_providers."omniroute"]',
+          'base_url = "https://header-quoted.example.com/v1"',
+        ].join("\n"),
+      ),
+    ).toEqual({
+      baseUrl: "https://header-quoted.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Dotted key assignment
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'model_provider = "omniroute"',
+          'model_providers.omniroute.base_url = "https://dotted.example.com/v1"',
+        ].join("\n"),
+      ),
+    ).toEqual({
+      baseUrl: "https://dotted.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Inline table assignment
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'model_provider = "omniroute"',
+          "[model_providers]",
+          'omniroute = { name = "OmniRoute", base_url = "https://inline.example.com/v1" }',
+        ].join("\n"),
+      ),
+    ).toEqual({
+      baseUrl: "https://inline.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Unrelated TOML constructs (multi-line strings, arrays, [[array_of_tables]], numbers, dates) parse cleanly
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        [
+          'model_provider = "omniroute"',
+          "approval_timeout = 30",
+          "enabled = true",
+          'tags = ["a", "b"]',
+          "[[mcp_servers]]",
+          'name = "demo"',
+          'args = [',
+          '  "--flag",',
+          "]",
+          '[model_providers."omniroute"]',
+          'base_url = """https://multiline.example.com/v1"""',
+        ].join("\n"),
+      ),
+    ).toEqual({
+      baseUrl: "https://multiline.example.com",
+      invalid: false,
+      hasExplicitModelProvider: true,
+    });
+
+    // Fail closed on syntax error (unclosed string)
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        'base_url = "https://broken.example.com/v1\n',
+      ).invalid,
+    ).toBe(true);
+
+    // Fail closed on non-string base_url
+    expect(parseCodexConfigBaseUrlDetailed("base_url = 123\n").invalid).toBe(
+      true,
+    );
+
+    // Fail closed on syntax error in config.toml blocking Codex fallback to Gemini URL
+    const homeDir = makeTempDir("fake-home-bad-toml-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gemini-gw.example.com/v1beta",
+        "OMNIROUTE_API_KEY=sk-codex-blocked",
+        "GEMINI_API_KEY=sk-agy-ok",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(codexToml, "base_url = 123\n");
+    fs.chmodSync(codexToml, 0o644);
+
+    const resolved = resolveGatewayConfig(baseSettings(), { homeDir });
+    // Antigravity still has its direct GOOGLE_GEMINI_BASE_URL; Codex is blocked
+    expect(resolved.targets.map((t) => t.id)).toEqual([
+      "omniroute:acp-antigravity",
+    ]);
+
+    // When model_provider = "openai" with no base_url, Codex must NOT inherit GOOGLE_GEMINI_BASE_URL
+    fs.writeFileSync(
+      codexToml,
+      ['model_provider = "openai"', "[model_providers.openai]", 'name = "OpenAI"'].join(
+        "\n",
+      ),
+    );
+    const resolvedOpenAi = resolveGatewayConfig(baseSettings(), { homeDir });
+    expect(resolvedOpenAi.targets.map((t) => t.id)).toEqual([
+      "omniroute:acp-antigravity",
+    ]);
+  });
+
+  it("rejects reserved built-in target IDs and ~ characters in extraTargetsJson", () => {
+    for (const reservedId of [
+      "omniroute:codex",
+      "omniroute:claude-code",
+      "omniroute:acp-antigravity",
+      "omniroute:custom~1",
+    ]) {
+      const payload = JSON.stringify([
+        {
+          id: reservedId,
+          adapter: "omniroute",
+          providerId: "codex",
+          label: "Collision",
+          baseUrl: "https://gateway.example.com",
+          keySetting: "omnirouteCodexKey",
+        },
+      ]);
+      expect(extraTargetsJsonStringSchema.safeParse(payload).success).toBe(false);
+    }
+
+    // parseDotenv ignores prototype pollution keys
+    const envParsed = parseDotenv(
+      ["__proto__=polluted", "constructor=bad", "OMNIROUTE_API_KEY=sk-safe"].join(
+        "\n",
+      ),
+    );
+    expect(Object.getPrototypeOf(envParsed)).toBeNull();
+    expect(envParsed.OMNIROUTE_API_KEY).toBe("sk-safe");
+    expect(Object.hasOwn(envParsed, "__proto__")).toBe(false);
+    expect(Object.hasOwn(envParsed, "constructor")).toBe(false);
   });
 });

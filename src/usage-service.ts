@@ -1,13 +1,20 @@
-import { createHash } from "node:crypto";
-import { experimental_PluginRpcRefusal } from "@get-bb/plugin-sdk";
+import { createHmac, randomBytes } from "node:crypto";
+import {
+  experimental_PluginRpcRefusal,
+  type BbPluginApi,
+} from "@get-bb/plugin-sdk";
+import { z } from "zod";
 
 import type { GatewayAdapterRegistry } from "./adapters/registry.js";
 import type { GatewayKeyTarget, GatewayUsageResult } from "./adapters/types.js";
 import type { UsageResource } from "./contract.js";
 
+type PluginKvStorage = BbPluginApi["storage"]["kv"];
+
 export interface UsageServiceOptions {
   registry: GatewayAdapterRegistry;
   getConfig: () => { sourceLabel: string; targets: readonly GatewayKeyTarget[] };
+  kv?: PluginKvStorage;
   now?: () => number;
   cacheTtlMs?: number;
   refreshMinIntervalMs?: number;
@@ -16,41 +23,57 @@ export interface UsageServiceOptions {
 interface CacheEntry {
   result: GatewayUsageResult;
   fetchedAtMs: number;
-  lastObservedAt: number | null;
-  generation: number;
   fingerprint: string;
 }
 
 interface InFlightEntry {
   promise: Promise<GatewayUsageResult>;
   controller: AbortController;
-  generation: number;
   fingerprint: string;
 }
 
 interface TargetBindingRecord {
-  fingerprint: string | null;
-  revision: number;
+  fingerprint: string;
   publicId: string;
+  lastObservedAt: number | null;
 }
 
 interface ResolvedActiveTarget {
-  readonly target: GatewayKeyTarget;
-  readonly publicId: string;
-  readonly fingerprint: string;
+  target: GatewayKeyTarget;
+  logicalId: string;
+  publicId: string;
+  fingerprint: string;
 }
 
 const DEFAULT_CACHE_TTL_MS = 60_000;
 const DEFAULT_REFRESH_MIN_INTERVAL_MS = 5_000;
+const KV_BINDINGS_KEY = "resource-bindings.v1";
+const MAX_ALLOCATED_ID_HISTORY = 256;
 
-function computeTargetFingerprint(target: GatewayKeyTarget): string {
-  return createHash("sha256")
+const persistedBindingEntrySchema = z.object({
+  fingerprint: z.string().min(1),
+  publicId: z.string().min(1),
+  lastObservedAt: z.number().int().nonnegative().nullable(),
+});
+
+const persistedBindingsStateSchema = z.object({
+  salt: z.string().min(16),
+  bindings: z.record(z.string(), persistedBindingEntrySchema),
+  allocatedIds: z.array(z.string().min(1)).max(MAX_ALLOCATED_ID_HISTORY).optional(),
+});
+
+function computeTargetFingerprint(
+  salt: string,
+  target: GatewayKeyTarget,
+): string {
+  // Intentionally omit `target.label` and `sourceLabel`: display-label edits
+  // do not change the underlying gateway account or quota identity.
+  return createHmac("sha256", salt)
     .update(
       JSON.stringify([
         target.adapter,
         target.providerId,
         target.gatewayProviderHint ?? "",
-        target.label,
         target.baseUrl,
         target.apiKey,
       ]),
@@ -155,124 +178,208 @@ function raceWithSignal<T>(
 export class UsageService {
   private readonly registry: GatewayAdapterRegistry;
   private readonly getConfig: UsageServiceOptions["getConfig"];
+  private readonly kv?: PluginKvStorage;
   private readonly now: () => number;
   private readonly cacheTtlMs: number;
   private readonly refreshMinIntervalMs: number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly targetBindings = new Map<string, TargetBindingRecord>();
-  private configGeneration = 0;
+  private readonly allocatedIds: string[] = [];
+  private readonly allocatedIdSet = new Set<string>();
+  private salt: string;
+  private persistChain: Promise<void> = Promise.resolve();
   private disposed = false;
 
   constructor(options: UsageServiceOptions) {
     this.registry = options.registry;
     this.getConfig = options.getConfig;
+    this.kv = options.kv;
     this.now = options.now ?? (() => Date.now());
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.refreshMinIntervalMs =
       options.refreshMinIntervalMs ?? DEFAULT_REFRESH_MIN_INTERVAL_MS;
-    this.syncTargetBindings(this.getConfig().targets);
+    this.salt = randomBytes(16).toString("hex");
+    if (!this.kv) {
+      this.syncTargetBindings(this.getConfig().targets);
+    }
   }
 
   /**
-   * Reconcile configured targets against the monotonic per-logical-target
-   * binding table. Whenever a target's binding fingerprint (adapter, provider,
-   * hint, label, baseUrl, or apiKey) changes—or the target disappears and is
-   * later re-added—its opaque public resource ID rotates (`<id>:r2`, `:r3`, …)
-   * so BB's consumer cache evicts stale measurements from the prior account.
+   * Load persisted opaque resource bindings and HMAC salt from `bb.storage.kv`
+   * so identical gateway bindings retain their `publicId` and `lastObservedAt`
+   * across plugin reloads, while rotated credentials always receive a fresh,
+   * never-reused opaque `publicId`.
+   */
+  async init(): Promise<void> {
+    let loadedValidState = false;
+    if (this.kv) {
+      try {
+        const raw = await this.kv.get<unknown>(KV_BINDINGS_KEY);
+        const parsed = persistedBindingsStateSchema.safeParse(raw);
+        if (parsed.success) {
+          loadedValidState = true;
+          this.salt = parsed.data.salt;
+          this.targetBindings.clear();
+          this.allocatedIds.length = 0;
+          this.allocatedIdSet.clear();
+
+          for (const id of parsed.data.allocatedIds ?? []) {
+            this.recordAllocatedId(id);
+          }
+          for (const [logicalId, entry] of Object.entries(parsed.data.bindings)) {
+            this.targetBindings.set(logicalId, {
+              fingerprint: entry.fingerprint,
+              publicId: entry.publicId,
+              lastObservedAt: entry.lastObservedAt,
+            });
+            this.recordAllocatedId(entry.publicId);
+          }
+        }
+      } catch {
+        // Fall back to fresh in-memory bindings if KV read fails.
+      }
+    }
+
+    const { changed } = this.syncTargetBindings(this.getConfig().targets);
+    if (this.kv && (!loadedValidState || changed)) {
+      await this.schedulePersist();
+    }
+  }
+
+  private recordAllocatedId(publicId: string): void {
+    if (this.allocatedIdSet.has(publicId)) {
+      return;
+    }
+    this.allocatedIds.push(publicId);
+    this.allocatedIdSet.add(publicId);
+    while (this.allocatedIds.length > MAX_ALLOCATED_ID_HISTORY) {
+      const oldest = this.allocatedIds.shift();
+      if (oldest !== undefined) {
+        this.allocatedIdSet.delete(oldest);
+      }
+    }
+  }
+
+  private allocatePublicId(logicalId: string, blocked: ReadonlySet<string>): string {
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const candidate = `${logicalId}~${randomBytes(6).toString("hex")}`;
+      if (!blocked.has(candidate) && !this.allocatedIdSet.has(candidate)) {
+        this.recordAllocatedId(candidate);
+        return candidate;
+      }
+    }
+    // Practically unreachable with 48-bit CSPRNG, fallback to 96 bits.
+    const fallback = `${logicalId}~${randomBytes(12).toString("hex")}`;
+    this.recordAllocatedId(fallback);
+    return fallback;
+  }
+
+  private schedulePersist(): Promise<void> {
+    if (!this.kv || this.disposed) {
+      return Promise.resolve();
+    }
+    const bindingsObj: Record<string, TargetBindingRecord> = Object.create(null);
+    for (const [logicalId, record] of this.targetBindings.entries()) {
+      bindingsObj[logicalId] = {
+        fingerprint: record.fingerprint,
+        publicId: record.publicId,
+        lastObservedAt: record.lastObservedAt,
+      };
+    }
+    const snapshot = {
+      salt: this.salt,
+      bindings: bindingsObj,
+      allocatedIds: [...this.allocatedIds],
+    };
+
+    const kv = this.kv;
+    this.persistChain = this.persistChain
+      .then(async () => {
+        if (this.disposed) {
+          return;
+        }
+        await kv.set(KV_BINDINGS_KEY, snapshot);
+      })
+      .catch(() => {
+        // Ignore persistence failures on shutdown/dispose or transient storage errors.
+      });
+    return this.persistChain;
+  }
+
+  /**
+   * Reconcile configured targets against the persisted opaque binding table.
+   * Identical `(adapter, providerId, gatewayProviderHint, baseUrl, apiKey)` keeps
+   * its `publicId` and `lastObservedAt`; any credential/destination change or
+   * removal+re-addition allocates a fresh CSPRNG `<id>~<12-hex>` ID that can
+   * never collide with user-configured IDs or previously issued IDs.
    */
   private syncTargetBindings(
     targets: readonly GatewayKeyTarget[],
-  ): ResolvedActiveTarget[] {
+  ): { resolved: ResolvedActiveTarget[]; changed: boolean } {
+    let changed = false;
     const activeLogicalIds = new Set(targets.map((target) => target.id));
 
-    // Mark removed targets as inactive while retaining their revision counter.
-    for (const [logicalId, binding] of this.targetBindings.entries()) {
-      if (!activeLogicalIds.has(logicalId) && binding.fingerprint !== null) {
-        binding.fingerprint = null;
+    for (const logicalId of [...this.targetBindings.keys()]) {
+      if (!activeLogicalIds.has(logicalId)) {
+        this.targetBindings.delete(logicalId);
+        changed = true;
       }
     }
 
     const usedPublicIds = new Set<string>();
     const resolved: ResolvedActiveTarget[] = [];
 
-    // Reserve all currently configured logical IDs so rotated suffixes never
-    // collide with another target's literal logical ID.
-    const reservedOtherIds = (selfLogicalId: string): Set<string> => {
-      const blocked = new Set<string>(usedPublicIds);
-      for (const id of activeLogicalIds) {
-        if (id !== selfLogicalId) {
-          blocked.add(id);
-        }
-      }
-      for (const [otherId, binding] of this.targetBindings.entries()) {
-        if (otherId !== selfLogicalId && binding.fingerprint !== null) {
-          blocked.add(binding.publicId);
-        }
-      }
-      return blocked;
-    };
-
     for (const target of targets) {
-      const fingerprint = computeTargetFingerprint(target);
+      const fingerprint = computeTargetFingerprint(this.salt, target);
       const existing = this.targetBindings.get(target.id);
 
-      if (!existing) {
-        const blocked = reservedOtherIds(target.id);
-        let revision = 1;
-        let publicId = target.id;
-        while (blocked.has(publicId)) {
-          revision += 1;
-          publicId = `${target.id}:r${revision}`;
-        }
-        this.targetBindings.set(target.id, {
-          fingerprint,
-          revision,
-          publicId,
-        });
-        usedPublicIds.add(publicId);
-        resolved.push({ target, publicId, fingerprint });
-        continue;
-      }
-
-      if (existing.fingerprint === fingerprint) {
+      if (
+        existing &&
+        existing.fingerprint === fingerprint &&
+        !usedPublicIds.has(existing.publicId)
+      ) {
         usedPublicIds.add(existing.publicId);
         resolved.push({
           target,
+          logicalId: target.id,
           publicId: existing.publicId,
           fingerprint,
         });
         continue;
       }
 
-      const blocked = reservedOtherIds(target.id);
-      let revision = existing.revision + 1;
-      let publicId = `${target.id}:r${revision}`;
-      while (blocked.has(publicId)) {
-        revision += 1;
-        publicId = `${target.id}:r${revision}`;
-      }
-
-      existing.fingerprint = fingerprint;
-      existing.revision = revision;
-      existing.publicId = publicId;
-
+      const publicId = this.allocatePublicId(target.id, usedPublicIds);
+      this.targetBindings.set(target.id, {
+        fingerprint,
+        publicId,
+        lastObservedAt: null,
+      });
       usedPublicIds.add(publicId);
-      resolved.push({ target, publicId, fingerprint });
+      changed = true;
+      resolved.push({
+        target,
+        logicalId: target.id,
+        publicId,
+        fingerprint,
+      });
     }
 
-    return resolved;
+    return { resolved, changed };
   }
 
   listResources(): { label?: string; resources: UsageResource[] } {
     const { sourceLabel, targets } = this.getConfig();
-    const active = this.syncTargetBindings(targets);
-    if (active.length === 0) {
+    const { resolved, changed } = this.syncTargetBindings(targets);
+    if (changed) {
+      void this.schedulePersist();
+    }
+    if (resolved.length === 0) {
       return { resources: [] };
     }
     return {
       label: sourceLabel,
-      resources: active.map(({ target, publicId }) => ({
+      resources: resolved.map(({ target, publicId }) => ({
         accountKey: null,
         id: publicId,
         providerId: target.providerId,
@@ -297,8 +404,11 @@ export class UsageService {
     }
 
     const { targets } = this.getConfig();
-    const active = this.syncTargetBindings(targets);
-    const match = active.find((entry) => entry.publicId === input.resourceId);
+    const { resolved, changed } = this.syncTargetBindings(targets);
+    if (changed) {
+      void this.schedulePersist();
+    }
+    const match = resolved.find((entry) => entry.publicId === input.resourceId);
     if (!match) {
       throw new experimental_PluginRpcRefusal({
         code: "not_found",
@@ -306,16 +416,11 @@ export class UsageService {
       });
     }
 
-    const { target, publicId, fingerprint } = match;
+    const { target, logicalId, publicId, fingerprint } = match;
     const nowMs = this.now();
-    const requestGeneration = this.configGeneration;
     const cached = this.cache.get(publicId);
 
-    if (
-      cached &&
-      cached.generation === requestGeneration &&
-      cached.fingerprint === fingerprint
-    ) {
+    if (cached && cached.fingerprint === fingerprint) {
       const ageMs = nowMs - cached.fetchedAtMs;
       if (!input.refresh) {
         const earliestResetMs = getEarliestResetAtMs(cached.result);
@@ -333,11 +438,7 @@ export class UsageService {
     }
 
     const existing = this.inFlight.get(publicId);
-    if (
-      existing &&
-      existing.generation === requestGeneration &&
-      existing.fingerprint === fingerprint
-    ) {
+    if (existing && existing.fingerprint === fingerprint) {
       const result = await raceWithSignal(existing.promise, callerSignal);
       return sanitizeElapsedResets(result, this.now());
     }
@@ -361,15 +462,18 @@ export class UsageService {
         });
 
         const completedAtMs = this.now();
-        const prior = this.cache.get(publicId);
-        const priorMatches =
-          prior &&
-          prior.generation === requestGeneration &&
-          prior.fingerprint === fingerprint;
-        const priorObservedAt = priorMatches ? prior.lastObservedAt : null;
+        const currentBinding = this.targetBindings.get(logicalId);
+        const bindingStillActive =
+          !this.disposed &&
+          currentBinding !== undefined &&
+          currentBinding.publicId === publicId &&
+          currentBinding.fingerprint === fingerprint;
+
+        const priorObservedAt = bindingStillActive
+          ? currentBinding.lastObservedAt
+          : null;
 
         let normalizedResult: GatewayUsageResult;
-        let nextLastObservedAt: number | null = priorObservedAt;
 
         if (result.usage.status === "ok") {
           const observedAt = result.observedAt ?? completedAtMs;
@@ -377,7 +481,10 @@ export class UsageService {
             { ...result, observedAt },
             completedAtMs,
           );
-          nextLastObservedAt = observedAt;
+          if (bindingStillActive && currentBinding.lastObservedAt !== observedAt) {
+            currentBinding.lastObservedAt = observedAt;
+            void this.schedulePersist();
+          }
         } else {
           // Non-"ok" states ("unauthenticated", "expired", "not_installed", "error")
           // never stamp failure timestamps into observedAt; preserve the last successful observation.
@@ -385,15 +492,12 @@ export class UsageService {
             ...result,
             observedAt: priorObservedAt,
           };
-          nextLastObservedAt = priorObservedAt;
         }
 
-        if (!this.disposed && requestGeneration === this.configGeneration) {
+        if (bindingStillActive) {
           this.cache.set(publicId, {
             result: normalizedResult,
             fetchedAtMs: completedAtMs,
-            lastObservedAt: nextLastObservedAt,
-            generation: requestGeneration,
             fingerprint,
           });
         }
@@ -413,7 +517,6 @@ export class UsageService {
     this.inFlight.set(publicId, {
       promise: fetchPromise,
       controller,
-      generation: requestGeneration,
       fingerprint,
     });
 
@@ -421,23 +524,49 @@ export class UsageService {
     return sanitizeElapsedResets(result, this.now());
   }
 
-  invalidateConfiguration(): void {
-    this.configGeneration += 1;
-    this.cache.clear();
-    for (const entry of this.inFlight.values()) {
-      entry.controller.abort(new Error("Gateway configuration changed"));
+  /**
+   * Reconcile cache and in-flight fetches after settings change.
+   * Only evicts/aborts targets whose binding fingerprint changed or that were
+   * removed; unchanged targets keep their `publicId`, cache, in-flight work,
+   * and `lastObservedAt` (for example across `sourceLabel`-only updates).
+   */
+  reconcileConfiguration(): void {
+    const { targets } = this.getConfig();
+    const { resolved, changed } = this.syncTargetBindings(targets);
+
+    const activeFingerprints = new Map<string, string>();
+    for (const entry of resolved) {
+      activeFingerprints.set(entry.publicId, entry.fingerprint);
     }
-    this.inFlight.clear();
-    this.syncTargetBindings(this.getConfig().targets);
+
+    for (const [publicId, cached] of [...this.cache.entries()]) {
+      if (activeFingerprints.get(publicId) !== cached.fingerprint) {
+        this.cache.delete(publicId);
+      }
+    }
+
+    for (const [publicId, entry] of [...this.inFlight.entries()]) {
+      if (activeFingerprints.get(publicId) !== entry.fingerprint) {
+        entry.controller.abort(new Error("Gateway configuration changed"));
+        this.inFlight.delete(publicId);
+      }
+    }
+
+    if (changed) {
+      void this.schedulePersist();
+    }
+  }
+
+  invalidateConfiguration(): void {
+    this.reconcileConfiguration();
   }
 
   clearCache(): void {
-    this.invalidateConfiguration();
+    this.cache.clear();
   }
 
   dispose(): void {
     this.disposed = true;
-    this.configGeneration += 1;
     for (const entry of this.inFlight.values()) {
       entry.controller.abort(new Error("Plugin disposed"));
     }
