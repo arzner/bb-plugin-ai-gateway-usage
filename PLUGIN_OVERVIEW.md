@@ -13,7 +13,7 @@ Queries OmniRoute's `GET /v1/me/status` endpoint and optionally enriches Claude 
 ## Requirements
 
 - An OmniRoute gateway (`v3.8.55+`) reachable over HTTPS or HTTP.
-- Virtual API keys with `self:usage` (plus `self:account-quota` for upstream windows), set via `bb plugin config ai-gateway-usage set` or local `0600` auto-discovery.
+- Virtual API keys with `self:usage` (plus `self:account-quota` for upstream windows), configured in Settings → Installed plugins → AI Gateway Usage or via local `0600` auto-discovery.
 
 ## Links
 

@@ -246,6 +246,88 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
+  it("rejects group-writable parent directories (0775) and world-writable sticky immediate parent for secret files", () => {
+    const dir = makeTempDir("parent-perms-");
+
+    // Group-writable parent directory (0775) must be rejected
+    const groupWritableDir = path.join(dir, "group-writable");
+    fs.mkdirSync(groupWritableDir, { mode: 0o775 });
+    fs.chmodSync(groupWritableDir, 0o775);
+    const keyInGroupDir = path.join(groupWritableDir, "secret.key");
+    fs.writeFileSync(keyInGroupDir, "sk-secret\n");
+    fs.chmodSync(keyInGroupDir, 0o600);
+
+    const resGroupDir = readRestrictedLocalFile(keyInGroupDir, {
+      requireStrictPermissions: true,
+    });
+    expect(resGroupDir.ok).toBe(false);
+    if (!resGroupDir.ok) {
+      expect(resGroupDir.reason).toBe("permissive_mode");
+    }
+
+    // World-writable sticky directory (1777) as immediate parent for a secret file must be rejected
+    const stickyDir = path.join(dir, "sticky-parent");
+    fs.mkdirSync(stickyDir);
+    fs.chmodSync(stickyDir, 0o1777);
+    const directSecret = path.join(stickyDir, "direct.key");
+    fs.writeFileSync(directSecret, "sk-direct\n");
+    fs.chmodSync(directSecret, 0o600);
+
+    const resStickyDirect = readRestrictedLocalFile(directSecret, {
+      requireStrictPermissions: true,
+    });
+    expect(resStickyDirect.ok).toBe(false);
+    if (!resStickyDirect.ok) {
+      expect(resStickyDirect.reason).toBe("permissive_mode");
+    }
+
+    // A 0700 subdirectory inside a sticky world-writable directory remains valid
+    const privateSub = path.join(stickyDir, "private-sub");
+    fs.mkdirSync(privateSub);
+    fs.chmodSync(privateSub, 0o700);
+    const nestedSecret = path.join(privateSub, "nested.key");
+    fs.writeFileSync(nestedSecret, "sk-nested\n");
+    fs.chmodSync(nestedSecret, 0o600);
+
+    const resNested = readRestrictedLocalFile(nestedSecret, {
+      requireStrictPermissions: true,
+    });
+    expect(resNested).toEqual({ ok: true, content: "sk-nested\n" });
+
+    // Restore permissions so temp cleanup succeeds cleanly
+    fs.chmodSync(stickyDir, 0o700);
+  });
+
+  it("ignores inactive [model_providers.*] tables in config.toml when model_provider is unset or points elsewhere", () => {
+    const withUnsetModelProvider = `
+[model_providers.inactive_gw]
+base_url = "https://inactive.example.com/v1"
+`;
+    expect(parseCodexConfigBaseUrl(withUnsetModelProvider)).toBeUndefined();
+
+    const withOtherModelProvider = `
+model_provider = "openai"
+base_url = "https://top-level-ignored.example.com/v1"
+
+[model_providers.omniroute]
+base_url = "https://inactive-omniroute.example.com/v1"
+`;
+    expect(parseCodexConfigBaseUrl(withOtherModelProvider)).toBeUndefined();
+
+    const withMatchingModelProvider = `
+model_provider = "omniroute"
+
+[model_providers.other]
+base_url = "https://other.example.com/v1"
+
+[model_providers.omniroute]
+base_url = "https://active-omniroute.example.com/v1"
+`;
+    expect(parseCodexConfigBaseUrl(withMatchingModelProvider)).toBe(
+      "https://active-omniroute.example.com",
+    );
+  });
+
   it("rejects group- or world-writable files when rejectGroupWorldWritable is enabled", () => {
     const dir = makeTempDir();
     for (const mode of [0o664, 0o646, 0o666]) {
@@ -638,6 +720,149 @@ describe("configuration resolution & extraTargetsJson validation", () => {
           },
         ]),
       ).success,
+    ).toBe(false);
+  });
+
+  it("resolves per-provider discovered URLs without cross-gateway key leakage and skips unattributed keys on multi-URL hosts", () => {
+    const homeDir = makeTempDir("fake-home-multi-gw-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gw-a.example.com/v1beta",
+        "ANTHROPIC_BASE_URL=https://gw-b.example.com/v1",
+        "OMNIROUTE_API_KEY=sk-codex-gw-c",
+        "GEMINI_API_KEY=sk-agy-gw-a",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    const claudeKeyFile = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKeyFile, "sk-claude-gw-b\n");
+    fs.chmodSync(claudeKeyFile, 0o600);
+
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(
+      codexToml,
+      [
+        'model_provider = "omniroute"',
+        "[model_providers.omniroute]",
+        'base_url = "https://gw-c.example.com/v1"',
+      ].join("\n"),
+    );
+    fs.chmodSync(codexToml, 0o644);
+
+    // Each provider gets its OWN discovered gateway URL; none leak across gateways
+    const resolved = resolveGatewayConfig(baseSettings(), { homeDir });
+    expect(resolved.targets).toHaveLength(3);
+    expect(
+      resolved.targets.find((t) => t.id === "omniroute:acp-antigravity"),
+    ).toMatchObject({
+      baseUrl: "https://gw-a.example.com",
+      apiKey: "sk-agy-gw-a",
+    });
+    expect(
+      resolved.targets.find((t) => t.id === "omniroute:claude-code"),
+    ).toMatchObject({
+      baseUrl: "https://gw-b.example.com",
+      apiKey: "sk-claude-gw-b",
+    });
+    expect(
+      resolved.targets.find((t) => t.id === "omniroute:codex"),
+    ).toMatchObject({
+      baseUrl: "https://gw-c.example.com",
+      apiKey: "sk-codex-gw-c",
+    });
+
+    // An extra target omitting baseUrl on a multi-URL host must be skipped with warning
+    const resolvedWithExtra = resolveGatewayConfig(
+      baseSettings({
+        omnirouteCodexKey: "sk-slot-codex",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "omniroute:extra-no-url",
+            adapter: "omniroute",
+            providerId: "codex",
+            label: "Extra",
+            keySetting: "omnirouteCodexKey",
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(
+      resolvedWithExtra.targets.some((t) => t.id === "omniroute:extra-no-url"),
+    ).toBe(false);
+    expect(
+      resolvedWithExtra.warnings.some((w) => w.includes("omniroute:extra-no-url")),
+    ).toBe(true);
+  });
+
+  it("skips unattributed discovered keys when host URLs are ambiguous or direct provider URLs conflict", () => {
+    const homeDir = makeTempDir("fake-home-ambiguous-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+
+    // GOOGLE_GEMINI_BASE_URL != OPENAI_BASE_URL, while Claude has no ANTHROPIC_BASE_URL
+    // and Codex has conflicting OPENAI_BASE_URL vs config.toml
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gw-a.example.com/v1beta",
+        "OPENAI_BASE_URL=https://gw-b.example.com/v1",
+        "OMNIROUTE_API_KEY=sk-codex-conflict",
+        "GEMINI_API_KEY=sk-agy-clean",
+      ].join("\n"),
+    );
+    fs.chmodSync(envFile, 0o600);
+
+    const claudeKeyFile = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKeyFile, "sk-claude-unattributed\n");
+    fs.chmodSync(claudeKeyFile, 0o600);
+
+    const codexToml = path.join(codexDir, "config.toml");
+    fs.writeFileSync(
+      codexToml,
+      'base_url = "https://gw-c.example.com/v1"\n',
+    );
+    fs.chmodSync(codexToml, 0o644);
+
+    const resolved = resolveGatewayConfig(baseSettings(), { homeDir });
+    // Only Antigravity has a single unambiguous direct URL
+    expect(resolved.targets.map((t) => t.id)).toEqual([
+      "omniroute:acp-antigravity",
+    ]);
+    expect(resolved.targets[0]?.baseUrl).toBe("https://gw-a.example.com");
+    expect(
+      resolved.warnings.some((w) => w.includes("Codex") || w.includes("omniroute:codex")),
+    ).toBe(true);
+    expect(
+      resolved.warnings.some((w) => w.includes("Claude") || w.includes("omniroute:claude-code")),
+    ).toBe(true);
+
+    // Even when explicit omnirouteBaseUrl is set, tainted Codex discovered key must NOT be sent
+    const resolvedWithExplicit = resolveGatewayConfig(
+      baseSettings({
+        omnirouteBaseUrl: "https://gw-b.example.com",
+      }),
+      { homeDir },
+    );
+    expect(
+      resolvedWithExplicit.targets.some((t) => t.id === "omniroute:codex"),
+    ).toBe(false);
+    expect(
+      resolvedWithExplicit.targets.some((t) => t.id === "omniroute:claude-code"),
+    ).toBe(false);
+    expect(
+      resolvedWithExplicit.targets.some((t) => t.id === "omniroute:acp-antigravity"),
     ).toBe(false);
   });
 });

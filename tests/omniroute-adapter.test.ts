@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { OmniRouteUsageAdapter } from "../src/adapters/omniroute.js";
+import {
+  computeBbNormalizedWindowLabel,
+  OmniRouteUsageAdapter,
+  sanitizeUnavailableReason,
+} from "../src/adapters/omniroute.js";
 import type { GatewayKeyTarget } from "../src/adapters/types.js";
 
 const NOW_MS = Date.parse("2026-12-17T22:00:00.000Z");
@@ -1135,6 +1139,299 @@ describe("OmniRouteUsageAdapter", () => {
     expect(resDegraded.usage.status).toBe("ok");
     if (resDegraded.usage.status === "ok") {
       expect(resDegraded.usage.windows).toHaveLength(1);
+    }
+  });
+
+  it("coalesces Codex/Claude quota aliases and guarantees unique post-BB-normalization labels", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            accountQuotas: [
+              {
+                provider: "codex",
+                plan: "prolite",
+                quotas: {
+                  weekly: { usedPercentage: 30, resetAt: FUTURE_7D },
+                  spark_session: {
+                    usedPercentage: 12,
+                    resetAt: "2026-12-18T03:00:00.000Z",
+                  },
+                  gpt_5_3_codex_spark_session: {
+                    usedPercentage: 64,
+                    resetAt: "2026-12-18T01:30:00.000Z",
+                  },
+                },
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      const sparkFiveHour = result.usage.windows.filter(
+        (w) => w.kind === "five-hour" && w.model === "Spark",
+      );
+      expect(sparkFiveHour).toHaveLength(1);
+      expect(sparkFiveHour[0]?.usedPercent).toBe(64);
+      expect(sparkFiveHour[0]?.resetsAt).toBe("2026-12-18T01:30:00.000Z");
+
+      const bbLabels = result.usage.windows.map(computeBbNormalizedWindowLabel);
+      expect(new Set(bbLabels).size).toBe(bbLabels.length);
+    }
+  });
+
+  it("preserves multi-account modelWindows in /v1/me/quota/claude with distinct post-BB-normalization labels", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Claude" },
+            accountQuotas: [
+              {
+                provider: "claude",
+                plan: "default_claude_max_5x",
+                quotas: {
+                  "session (5h)": { usedPercentage: 20, resetAt: FUTURE_5H },
+                  "weekly (7d)": { usedPercentage: 35, resetAt: FUTURE_7D },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/claude")) {
+          return jsonResponse({
+            pools: [
+              {
+                ref: "pool-main",
+                weight: 100,
+                accounts: [
+                  {
+                    slot: 1,
+                    modelWindows: {
+                      windows: [
+                        {
+                          label: "weekly sonnet (7d)",
+                          usedPercent: 14,
+                          resetAt: FUTURE_7D,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    slot: 2,
+                    modelWindows: {
+                      windows: [
+                        {
+                          label: "weekly sonnet (7d)",
+                          usedPercent: 92,
+                          resetAt: FUTURE_7D,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(
+      makeTarget({
+        id: "omniroute:claude-code",
+        providerId: "claude-code",
+        gatewayProviderHint: "claude",
+      }),
+      {
+        refresh: true,
+        signal: new AbortController().signal,
+        nowMs: NOW_MS,
+      },
+    );
+
+    expect(result.usage.status).toBe("ok");
+    if (result.usage.status === "ok") {
+      const sonnetWindows = result.usage.windows.filter(
+        (w) => w.kind === "weekly" && w.model?.startsWith("Sonnet"),
+      );
+      expect(sonnetWindows).toHaveLength(2);
+      expect(sonnetWindows.map((w) => w.usedPercent)).toEqual([14, 92]);
+      expect(sonnetWindows.map(computeBbNormalizedWindowLabel)).toEqual([
+        "Weekly · Sonnet #1",
+        "Weekly · Sonnet #2",
+      ]);
+
+      const allBbLabels = result.usage.windows.map(
+        computeBbNormalizedWindowLabel,
+      );
+      expect(new Set(allBbLabels).size).toBe(allBbLabels.length);
+    }
+  });
+
+  it("uses completedNowMs (not stale primaryAccount.fetchedAt) when primaryAccount is unavailable and only key limits are returned", async () => {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            limits: [
+              {
+                source: "budget",
+                metric: "usd",
+                window: "daily",
+                limit: 10,
+                used: 2,
+                resetAt: FUTURE_5H,
+              },
+            ],
+            accountQuotas: [
+              {
+                provider: "codex",
+                available: false,
+                stale: true,
+                fetchedAt: "2026-01-01T00:00:00.000Z",
+                reason: "fetch_failed",
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+
+    expect(result.usage.status).toBe("ok");
+    expect(result.observedAt).toBe(NOW_MS);
+  });
+
+  it("cancels and reports a clean error when HTTP response body exceeds maxResponseBytes", async () => {
+    // 1. Rejected via Content-Length header
+    let headerBodyCancelled = false;
+    const headerStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(512)));
+        controller.close();
+      },
+      cancel() {
+        headerBodyCancelled = true;
+      },
+    });
+    const adapterHeader = new OmniRouteUsageAdapter({
+      maxResponseBytes: 128,
+      fetchImpl: async () =>
+        new Response(headerStream, {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-length": "512",
+          },
+        }),
+    });
+    const resHeader = await adapterHeader.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(resHeader.usage.status).toBe("error");
+    if (resHeader.usage.status === "error") {
+      expect(resHeader.usage.message).toContain("exceeded maximum allowed size");
+    }
+    expect(headerBodyCancelled).toBe(true);
+
+    // 2. Rejected while streaming chunks without Content-Length
+    let streamBodyCancelled = false;
+    const streamingBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("a".repeat(80)));
+      },
+      cancel() {
+        streamBodyCancelled = true;
+      },
+    });
+    const adapterStream = new OmniRouteUsageAdapter({
+      maxResponseBytes: 128,
+      fetchImpl: async () =>
+        new Response(streamingBody, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    const resStream = await adapterStream.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(resStream.usage.status).toBe("error");
+    if (resStream.usage.status === "error") {
+      expect(resStream.usage.message).toContain("exceeded maximum allowed size");
+    }
+    expect(streamBodyCancelled).toBe(true);
+  });
+
+  it("handles prototype keys safely in sanitizeUnavailableReason and combines unavailable + /quota error diagnostics", async () => {
+    const defaultMsg =
+      "Upstream subscription quota is temporarily unavailable in OmniRoute.";
+    expect(sanitizeUnavailableReason("constructor")).toBe(defaultMsg);
+    expect(sanitizeUnavailableReason("__proto__")).toBe(defaultMsg);
+    expect(sanitizeUnavailableReason("toString")).toBe(defaultMsg);
+    expect(typeof sanitizeUnavailableReason("valueOf")).toBe("string");
+
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/v1/me/status")) {
+          return jsonResponse({
+            apiKey: { id: "k1", name: "Codex" },
+            limits: [],
+            accountQuotas: [
+              {
+                provider: "codex",
+                available: false,
+                reason: "fetch_failed",
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/me/quota/codex")) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const result = await adapter.collect(makeTarget(), {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+    expect(result.usage.status).toBe("error");
+    if (result.usage.status === "error") {
+      expect(result.usage.message).toContain(
+        "OmniRoute could not fetch upstream subscription quota.",
+      );
+      expect(result.usage.message).toContain("HTTP 503");
+      expect(result.usage.message).toContain("/v1/me/quota/codex");
     }
   });
 });

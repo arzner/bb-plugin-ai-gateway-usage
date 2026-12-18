@@ -28,6 +28,18 @@ interface InFlightEntry {
   fingerprint: string;
 }
 
+interface TargetBindingRecord {
+  fingerprint: string | null;
+  revision: number;
+  publicId: string;
+}
+
+interface ResolvedActiveTarget {
+  readonly target: GatewayKeyTarget;
+  readonly publicId: string;
+  readonly fingerprint: string;
+}
+
 const DEFAULT_CACHE_TTL_MS = 60_000;
 const DEFAULT_REFRESH_MIN_INTERVAL_MS = 5_000;
 
@@ -38,6 +50,7 @@ function computeTargetFingerprint(target: GatewayKeyTarget): string {
         target.adapter,
         target.providerId,
         target.gatewayProviderHint ?? "",
+        target.label,
         target.baseUrl,
         target.apiKey,
       ]),
@@ -147,6 +160,7 @@ export class UsageService {
   private readonly refreshMinIntervalMs: number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, InFlightEntry>();
+  private readonly targetBindings = new Map<string, TargetBindingRecord>();
   private configGeneration = 0;
   private disposed = false;
 
@@ -157,18 +171,110 @@ export class UsageService {
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.refreshMinIntervalMs =
       options.refreshMinIntervalMs ?? DEFAULT_REFRESH_MIN_INTERVAL_MS;
+    this.syncTargetBindings(this.getConfig().targets);
+  }
+
+  /**
+   * Reconcile configured targets against the monotonic per-logical-target
+   * binding table. Whenever a target's binding fingerprint (adapter, provider,
+   * hint, label, baseUrl, or apiKey) changes—or the target disappears and is
+   * later re-added—its opaque public resource ID rotates (`<id>:r2`, `:r3`, …)
+   * so BB's consumer cache evicts stale measurements from the prior account.
+   */
+  private syncTargetBindings(
+    targets: readonly GatewayKeyTarget[],
+  ): ResolvedActiveTarget[] {
+    const activeLogicalIds = new Set(targets.map((target) => target.id));
+
+    // Mark removed targets as inactive while retaining their revision counter.
+    for (const [logicalId, binding] of this.targetBindings.entries()) {
+      if (!activeLogicalIds.has(logicalId) && binding.fingerprint !== null) {
+        binding.fingerprint = null;
+      }
+    }
+
+    const usedPublicIds = new Set<string>();
+    const resolved: ResolvedActiveTarget[] = [];
+
+    // Reserve all currently configured logical IDs so rotated suffixes never
+    // collide with another target's literal logical ID.
+    const reservedOtherIds = (selfLogicalId: string): Set<string> => {
+      const blocked = new Set<string>(usedPublicIds);
+      for (const id of activeLogicalIds) {
+        if (id !== selfLogicalId) {
+          blocked.add(id);
+        }
+      }
+      for (const [otherId, binding] of this.targetBindings.entries()) {
+        if (otherId !== selfLogicalId && binding.fingerprint !== null) {
+          blocked.add(binding.publicId);
+        }
+      }
+      return blocked;
+    };
+
+    for (const target of targets) {
+      const fingerprint = computeTargetFingerprint(target);
+      const existing = this.targetBindings.get(target.id);
+
+      if (!existing) {
+        const blocked = reservedOtherIds(target.id);
+        let revision = 1;
+        let publicId = target.id;
+        while (blocked.has(publicId)) {
+          revision += 1;
+          publicId = `${target.id}:r${revision}`;
+        }
+        this.targetBindings.set(target.id, {
+          fingerprint,
+          revision,
+          publicId,
+        });
+        usedPublicIds.add(publicId);
+        resolved.push({ target, publicId, fingerprint });
+        continue;
+      }
+
+      if (existing.fingerprint === fingerprint) {
+        usedPublicIds.add(existing.publicId);
+        resolved.push({
+          target,
+          publicId: existing.publicId,
+          fingerprint,
+        });
+        continue;
+      }
+
+      const blocked = reservedOtherIds(target.id);
+      let revision = existing.revision + 1;
+      let publicId = `${target.id}:r${revision}`;
+      while (blocked.has(publicId)) {
+        revision += 1;
+        publicId = `${target.id}:r${revision}`;
+      }
+
+      existing.fingerprint = fingerprint;
+      existing.revision = revision;
+      existing.publicId = publicId;
+
+      usedPublicIds.add(publicId);
+      resolved.push({ target, publicId, fingerprint });
+    }
+
+    return resolved;
   }
 
   listResources(): { label?: string; resources: UsageResource[] } {
     const { sourceLabel, targets } = this.getConfig();
-    if (targets.length === 0) {
+    const active = this.syncTargetBindings(targets);
+    if (active.length === 0) {
       return { resources: [] };
     }
     return {
       label: sourceLabel,
-      resources: targets.map((target) => ({
+      resources: active.map(({ target, publicId }) => ({
         accountKey: null,
-        id: target.id,
+        id: publicId,
         providerId: target.providerId,
         label: target.label,
         scope: { kind: "shared" as const },
@@ -191,18 +297,19 @@ export class UsageService {
     }
 
     const { targets } = this.getConfig();
-    const target = targets.find((candidate) => candidate.id === input.resourceId);
-    if (!target) {
+    const active = this.syncTargetBindings(targets);
+    const match = active.find((entry) => entry.publicId === input.resourceId);
+    if (!match) {
       throw new experimental_PluginRpcRefusal({
         code: "not_found",
         message: `Unknown gateway usage resource "${input.resourceId}".`,
       });
     }
 
+    const { target, publicId, fingerprint } = match;
     const nowMs = this.now();
     const requestGeneration = this.configGeneration;
-    const fingerprint = computeTargetFingerprint(target);
-    const cached = this.cache.get(target.id);
+    const cached = this.cache.get(publicId);
 
     if (
       cached &&
@@ -225,7 +332,7 @@ export class UsageService {
       }
     }
 
-    const existing = this.inFlight.get(target.id);
+    const existing = this.inFlight.get(publicId);
     if (
       existing &&
       existing.generation === requestGeneration &&
@@ -254,7 +361,7 @@ export class UsageService {
         });
 
         const completedAtMs = this.now();
-        const prior = this.cache.get(target.id);
+        const prior = this.cache.get(publicId);
         const priorMatches =
           prior &&
           prior.generation === requestGeneration &&
@@ -282,7 +389,7 @@ export class UsageService {
         }
 
         if (!this.disposed && requestGeneration === this.configGeneration) {
-          this.cache.set(target.id, {
+          this.cache.set(publicId, {
             result: normalizedResult,
             fetchedAtMs: completedAtMs,
             lastObservedAt: nextLastObservedAt,
@@ -293,9 +400,9 @@ export class UsageService {
 
         return normalizedResult;
       } finally {
-        const current = this.inFlight.get(target.id);
+        const current = this.inFlight.get(publicId);
         if (current?.controller === controller) {
-          this.inFlight.delete(target.id);
+          this.inFlight.delete(publicId);
         }
       }
     })();
@@ -303,7 +410,7 @@ export class UsageService {
     // Prevent unhandled rejections if all callers disconnect or config invalidates while in flight.
     fetchPromise.catch(() => {});
 
-    this.inFlight.set(target.id, {
+    this.inFlight.set(publicId, {
       promise: fetchPromise,
       controller,
       generation: requestGeneration,
@@ -321,6 +428,7 @@ export class UsageService {
       entry.controller.abort(new Error("Gateway configuration changed"));
     }
     this.inFlight.clear();
+    this.syncTargetBindings(this.getConfig().targets);
   }
 
   clearCache(): void {

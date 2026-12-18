@@ -24,23 +24,42 @@ export type FetchLike = (
 export interface OmniRouteAdapterOptions {
   fetchImpl?: FetchLike;
   timeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576;
 
-const SANITIZED_UNAVAILABLE_REASONS: Readonly<Record<string, string>> = {
-  connection_lookup_failed:
+const SANITIZED_UNAVAILABLE_REASONS = new Map<string, string>([
+  [
+    "connection_lookup_failed",
     "Upstream account connection could not be resolved in OmniRoute.",
-  not_supported:
+  ],
+  [
+    "not_supported",
     "Upstream subscription quota reporting is not supported for this provider in OmniRoute.",
-  fetch_failed: "OmniRoute could not fetch upstream subscription quota.",
-  not_available: "Upstream subscription quota is currently unavailable in OmniRoute.",
-  store_unavailable: "OmniRoute quota store is temporarily unavailable.",
-  percent_attribution_unavailable:
+  ],
+  [
+    "fetch_failed",
+    "OmniRoute could not fetch upstream subscription quota.",
+  ],
+  [
+    "not_available",
+    "Upstream subscription quota is currently unavailable in OmniRoute.",
+  ],
+  [
+    "store_unavailable",
+    "OmniRoute quota store is temporarily unavailable.",
+  ],
+  [
+    "percent_attribution_unavailable",
     "Percentage quota attribution is unavailable for this account in OmniRoute.",
-  window_not_reported:
+  ],
+  [
+    "window_not_reported",
     "Upstream provider did not report an active quota window.",
-};
+  ],
+]);
 
 const DEFAULT_UNAVAILABLE_MESSAGE =
   "Upstream subscription quota is temporarily unavailable in OmniRoute.";
@@ -105,7 +124,7 @@ export function sanitizeUnavailableReason(
     return DEFAULT_UNAVAILABLE_MESSAGE;
   }
   const normalized = rawReason.trim().toLowerCase();
-  return SANITIZED_UNAVAILABLE_REASONS[normalized] ?? DEFAULT_UNAVAILABLE_MESSAGE;
+  return SANITIZED_UNAVAILABLE_REASONS.get(normalized) ?? DEFAULT_UNAVAILABLE_MESSAGE;
 }
 
 function titleCaseToken(token: string): string {
@@ -263,6 +282,88 @@ function makeStandardWindow(
     model,
     cost: null,
   };
+}
+
+/**
+ * Compute the exact row label produced by BB 0.52.0's `normalizeUsageMeasurement`.
+ * Non-`"custom"` windows ignore `window.label` and derive their rendered label
+ * solely from `(kind, model)`, which BB's frontend then uses as the React key.
+ */
+export function computeBbNormalizedWindowLabel(window: UsageWindow): string {
+  if (window.kind === "custom") {
+    return window.label;
+  }
+  const base =
+    window.kind === "five-hour"
+      ? "Five-hour limit"
+      : window.kind === "daily"
+        ? "Daily limit"
+        : "Weekly limit";
+  if (window.model === null) {
+    return base;
+  }
+  const trimmedModel = window.model.trim();
+  if (trimmedModel.length === 0) {
+    return base;
+  }
+  const capitalized =
+    trimmedModel.charAt(0).toUpperCase() + trimmedModel.slice(1);
+  if (window.kind === "weekly") {
+    return `Weekly · ${capitalized}`;
+  }
+  return `${base} · ${capitalized}`;
+}
+
+function pickEarliestResetsAt(
+  a: string | null,
+  b: string | null,
+): string | null {
+  if (a === null) {
+    return b;
+  }
+  if (b === null) {
+    return a;
+  }
+  const msA = Date.parse(a);
+  const msB = Date.parse(b);
+  if (!Number.isFinite(msA)) {
+    return b;
+  }
+  if (!Number.isFinite(msB)) {
+    return a;
+  }
+  return msA <= msB ? a : b;
+}
+
+function coalesceCanonicalAccountWindows(
+  windows: readonly UsageWindow[],
+): UsageWindow[] {
+  const result: UsageWindow[] = [];
+  const indexByCanonicalKey = new Map<string, number>();
+
+  for (const window of windows) {
+    if (window.kind === "custom") {
+      result.push(window);
+      continue;
+    }
+    const key = windowDedupKey(window);
+    const existingIndex = indexByCanonicalKey.get(key);
+    if (existingIndex === undefined) {
+      indexByCanonicalKey.set(key, result.length);
+      result.push(window);
+    } else {
+      const existing = result[existingIndex]!;
+      result[existingIndex] = {
+        ...existing,
+        usedPercent: roundPercent(
+          Math.max(existing.usedPercent, window.usedPercent),
+        ),
+        resetsAt: pickEarliestResetsAt(existing.resetsAt, window.resetsAt),
+      };
+    }
+  }
+
+  return result;
 }
 
 function slugify(value: string): string {
@@ -691,33 +792,33 @@ function mapAccountQuotaWindows(
   quotas: Record<string, OmniRouteQuotaEntry>,
   nowMs: number,
 ): UsageWindow[] {
+  let rawWindows: UsageWindow[];
   if (provider === "agy") {
-    return mapAntigravityQuotas(quotas, nowMs);
-  }
-  if (provider === "claude") {
-    return mapClaudeQuotas(quotas, nowMs);
-  }
-  if (provider === "codex") {
-    return mapCodexQuotas(quotas, nowMs);
-  }
-  const windows: UsageWindow[] = [];
-  for (const [key, entry] of Object.entries(quotas)) {
-    const used = resolveQuotaUsedPercent(entry);
-    if (used === null) {
-      continue;
+    rawWindows = mapAntigravityQuotas(quotas, nowMs);
+  } else if (provider === "claude") {
+    rawWindows = mapClaudeQuotas(quotas, nowMs);
+  } else if (provider === "codex") {
+    rawWindows = mapCodexQuotas(quotas, nowMs);
+  } else {
+    rawWindows = [];
+    for (const [key, entry] of Object.entries(quotas)) {
+      const used = resolveQuotaUsedPercent(entry);
+      if (used === null) {
+        continue;
+      }
+      const { kind, model } = parseModelWindowLabel(key);
+      rawWindows.push(
+        makeStandardWindow(
+          `quota:${slugify(key)}`,
+          kind,
+          model,
+          used,
+          normalizeResetsAt(entry.resetAt, nowMs),
+        ),
+      );
     }
-    const { kind, model } = parseModelWindowLabel(key);
-    windows.push(
-      makeStandardWindow(
-        `quota:${slugify(key)}`,
-        kind,
-        model,
-        used,
-        normalizeResetsAt(entry.resetAt, nowMs),
-      ),
-    );
   }
-  return windows;
+  return coalesceCanonicalAccountWindows(rawWindows);
 }
 
 function windowDedupKey(window: UsageWindow): string {
@@ -770,20 +871,50 @@ interface RawShareCandidate {
   resetsAt: string | null;
 }
 
+interface RawModelWindowCandidate {
+  poolIndex: number;
+  poolTag: string;
+  accountSlot: string | number;
+  rawIdOrLabel: string;
+  kind: UsageWindowKind;
+  baseModel: string;
+  normalizedModel: string;
+  usedPercent: number;
+  resetsAt: string | null;
+}
+
+function modelCandidateMatchesExisting(
+  candidate: RawModelWindowCandidate,
+  existing: UsageWindow,
+): boolean {
+  const existingModel = (existing.model ?? "").trim().toLowerCase();
+  if (
+    candidate.kind === existing.kind &&
+    candidate.normalizedModel === existingModel
+  ) {
+    return true;
+  }
+  if (
+    (candidate.normalizedModel === "code review" ||
+      candidate.normalizedModel === "spark" ||
+      candidate.normalizedModel === "reserve") &&
+    candidate.kind === "custom" &&
+    existingModel === candidate.normalizedModel
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function extractQuotaEnrichmentWindows(
   quotaResponse: OmniRouteQuotaResponse,
   existingWindows: UsageWindow[],
   nowMs: number,
 ): UsageWindow[] {
   const added: UsageWindow[] = [];
-  const existingKeys = new Set(existingWindows.map(windowDedupKey));
   const existingIds = new Set(existingWindows.map((window) => window.id));
-  const existingModels = new Set(
-    existingWindows
-      .map((window) => window.model?.trim().toLowerCase())
-      .filter((model): model is string => Boolean(model)),
-  );
 
+  const modelCandidates: RawModelWindowCandidate[] = [];
   const shareCandidates: RawShareCandidate[] = [];
 
   for (let poolIndex = 0; poolIndex < quotaResponse.pools.length; poolIndex += 1) {
@@ -802,6 +933,8 @@ function extractQuotaEnrichmentWindows(
       const account = accounts[accountIndex]!;
       const accountSlot = account.slot ?? accountIndex + 1;
 
+      // Coalesce modelWindow aliases within the same (poolIndex, accountSlot).
+      const perAccountModelMap = new Map<string, RawModelWindowCandidate>();
       for (const mw of account.modelWindows?.windows ?? []) {
         const parsed = parseModelWindowLabel(mw.label);
         let kind: UsageWindowKind =
@@ -811,44 +944,32 @@ function extractQuotaEnrichmentWindows(
         if (kind === "custom" && mw.window) {
           kind = parseModelWindowLabel(mw.window).kind;
         }
-        const model = parsed.model ?? mw.label.trim();
-        const candidate = makeStandardWindow(
-          `model:${slugify(mw.id ?? mw.label)}`,
-          kind,
-          model,
-          mw.usedPercent,
-          normalizeResetsAt(mw.resetAt, nowMs),
-        );
-        const dedupKey = windowDedupKey(candidate);
-        const normalizedModel = model.trim().toLowerCase();
+        const baseModel = parsed.model ?? mw.label.trim();
+        const normalizedModel = baseModel.trim().toLowerCase();
+        const resetsAt = normalizeResetsAt(mw.resetAt, nowMs);
+        const usedPercent = roundPercent(mw.usedPercent);
+        const rawIdOrLabel = mw.id ?? mw.label;
 
-        // Avoid duplicating Code Review or Spark windows that /v1/me/status already reported.
-        if (existingKeys.has(dedupKey) || existingIds.has(candidate.id)) {
-          continue;
+        const aliasKey = `${kind}:${normalizedModel}`;
+        const prev = perAccountModelMap.get(aliasKey);
+        if (!prev) {
+          perAccountModelMap.set(aliasKey, {
+            poolIndex,
+            poolTag,
+            accountSlot,
+            rawIdOrLabel,
+            kind,
+            baseModel,
+            normalizedModel,
+            usedPercent,
+            resetsAt,
+          });
+        } else {
+          prev.usedPercent = Math.max(prev.usedPercent, usedPercent);
+          prev.resetsAt = pickEarliestResetsAt(prev.resetsAt, resetsAt);
         }
-        if (
-          (normalizedModel === "code review" ||
-            normalizedModel === "spark" ||
-            normalizedModel === "reserve") &&
-          kind === "custom" &&
-          existingModels.has(normalizedModel)
-        ) {
-          continue;
-        }
-        if (
-          normalizedModel === "code review" &&
-          existingKeys.has("custom:code review") &&
-          kind === "weekly" &&
-          existingKeys.has("weekly:code review")
-        ) {
-          continue;
-        }
-
-        existingKeys.add(dedupKey);
-        existingIds.add(candidate.id);
-        existingModels.add(normalizedModel);
-        added.push(candidate);
       }
+      modelCandidates.push(...perAccountModelMap.values());
 
       if (!isSharedPool) {
         continue;
@@ -890,6 +1011,102 @@ function extractQuotaEnrichmentWindows(
         });
       }
     }
+  }
+
+  // Suppress at most ONE matching candidate per existing /v1/me/status window so
+  // additional accounts in multi-account pools are never dropped.
+  const suppressedIndices = new Set<number>();
+  for (const existing of existingWindows) {
+    let bestIndex = -1;
+    let bestScore = -1;
+    for (let i = 0; i < modelCandidates.length; i += 1) {
+      if (suppressedIndices.has(i)) {
+        continue;
+      }
+      const candidate = modelCandidates[i]!;
+      if (!modelCandidateMatchesExisting(candidate, existing)) {
+        continue;
+      }
+      let score = 1;
+      if (candidate.usedPercent === existing.usedPercent) {
+        score += 2;
+      }
+      if (candidate.resetsAt === existing.resetsAt) {
+        score += 2;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIndex = i;
+      }
+    }
+    if (bestIndex !== -1) {
+      suppressedIndices.add(bestIndex);
+    }
+  }
+
+  const remainingModelCandidates = modelCandidates.filter(
+    (_candidate, index) => !suppressedIndices.has(index),
+  );
+
+  // Track total occurrences across existingWindows + remainingModelCandidates per (kind, normalizedModel).
+  const totalModelKeyCounts = new Map<string, number>();
+  for (const existing of existingWindows) {
+    const key = windowDedupKey(existing);
+    totalModelKeyCounts.set(key, (totalModelKeyCounts.get(key) ?? 0) + 1);
+  }
+  const distinctModelPools = new Set<number>();
+  const modelAccountsPerPool = new Map<number, Set<string | number>>();
+
+  for (const item of remainingModelCandidates) {
+    const key = `${item.kind}:${item.normalizedModel}`;
+    totalModelKeyCounts.set(key, (totalModelKeyCounts.get(key) ?? 0) + 1);
+    distinctModelPools.add(item.poolIndex);
+    let slots = modelAccountsPerPool.get(item.poolIndex);
+    if (!slots) {
+      slots = new Set<string | number>();
+      modelAccountsPerPool.set(item.poolIndex, slots);
+    }
+    slots.add(item.accountSlot);
+  }
+
+  const hasMultipleModelPools = distinctModelPools.size > 1;
+
+  for (const item of remainingModelCandidates) {
+    const key = `${item.kind}:${item.normalizedModel}`;
+    const totalCount = totalModelKeyCounts.get(key) ?? 1;
+
+    let id: string;
+    let model: string;
+
+    if (totalCount <= 1 && !hasMultipleModelPools) {
+      id = `model:${slugify(item.rawIdOrLabel)}`;
+      model = item.baseModel;
+    } else if (!hasMultipleModelPools) {
+      id = `model:${slugify(item.poolTag)}:s${item.accountSlot}:${slugify(item.rawIdOrLabel)}`;
+      model = `${item.baseModel} #${item.accountSlot}`;
+    } else {
+      const poolHasMultipleAccounts =
+        (modelAccountsPerPool.get(item.poolIndex)?.size ?? 1) > 1;
+      id = `model:${slugify(item.poolTag)}:s${item.accountSlot}:${slugify(item.rawIdOrLabel)}`;
+      model = poolHasMultipleAccounts
+        ? `${item.baseModel} ${item.poolTag}#${item.accountSlot}`
+        : `${item.baseModel} ${item.poolTag}`;
+    }
+
+    if (existingIds.has(id)) {
+      id = `${id}:${slugify(item.poolTag)}:s${item.accountSlot}`;
+    }
+    existingIds.add(id);
+
+    added.push(
+      makeStandardWindow(
+        id,
+        item.kind,
+        model,
+        item.usedPercent,
+        item.resetsAt,
+      ),
+    );
   }
 
   const periodCounts = new Map<string, number>();
@@ -1109,49 +1326,71 @@ function mapKeyLimits(
 }
 
 /**
- * Enforce unique window `id` and `label` across a measurement.
- * BB 0.52.0 uses `window.label` as the React row key in the Provider usage card,
- * so duplicate labels would collide or drop rows in the UI.
+ * Enforce unique window `id` and post-BB-normalization `label` across a measurement.
+ * BB 0.52.0 recomputes `label` from `(kind, model)` for non-"custom" windows and
+ * uses the normalized `window.label` as the React row key in the Provider usage card,
+ * so disambiguation for non-"custom" windows must adjust `model` (not only `label`).
  */
 function ensureUniqueWindowIdsAndLabels(
   windows: readonly UsageWindow[],
 ): UsageWindow[] {
-  const seenIds = new Map<string, number>();
-  const seenLabels = new Map<string, number>();
+  const seenIds = new Set<string>();
+  const seenNormalizedLabels = new Set<string>();
 
   return windows.map((window) => {
     let nextId = window.id;
-    const idCount = seenIds.get(nextId) ?? 0;
-    if (idCount > 0) {
-      let suffix = idCount + 1;
+    if (seenIds.has(nextId)) {
+      let suffix = 2;
       while (seenIds.has(`${window.id}:${suffix}`)) {
         suffix += 1;
       }
       nextId = `${window.id}:${suffix}`;
     }
-    seenIds.set(window.id, idCount + 1);
-    seenIds.set(nextId, 1);
+    seenIds.add(nextId);
 
-    let nextLabel = window.label;
-    const labelCount = seenLabels.get(nextLabel) ?? 0;
-    if (labelCount > 0) {
-      let suffix = labelCount + 1;
-      while (seenLabels.has(`${window.label} #${suffix}`)) {
+    let candidate: UsageWindow =
+      nextId === window.id ? window : { ...window, id: nextId };
+
+    let normalizedLabel = computeBbNormalizedWindowLabel(candidate);
+    if (seenNormalizedLabels.has(normalizedLabel)) {
+      let suffix = 2;
+      while (true) {
+        if (candidate.kind === "custom") {
+          const nextLabel = `${window.label} #${suffix}`;
+          const trial: UsageWindow = { ...candidate, label: nextLabel };
+          const trialNorm = computeBbNormalizedWindowLabel(trial);
+          if (!seenNormalizedLabels.has(trialNorm)) {
+            candidate = trial;
+            normalizedLabel = trialNorm;
+            break;
+          }
+        } else {
+          const nextModel =
+            window.model !== null && window.model.trim().length > 0
+              ? `${window.model.trim()} #${suffix}`
+              : `#${suffix}`;
+          const trial = makeStandardWindow(
+            candidate.id,
+            candidate.kind,
+            nextModel,
+            candidate.usedPercent,
+            candidate.resetsAt,
+          );
+          const trialWithCost: UsageWindow =
+            candidate.cost !== null ? { ...trial, cost: candidate.cost } : trial;
+          const trialNorm = computeBbNormalizedWindowLabel(trialWithCost);
+          if (!seenNormalizedLabels.has(trialNorm)) {
+            candidate = trialWithCost;
+            normalizedLabel = trialNorm;
+            break;
+          }
+        }
         suffix += 1;
       }
-      nextLabel = `${window.label} #${suffix}`;
     }
-    seenLabels.set(window.label, labelCount + 1);
-    seenLabels.set(nextLabel, 1);
 
-    if (nextId === window.id && nextLabel === window.label) {
-      return window;
-    }
-    return {
-      ...window,
-      id: nextId,
-      label: nextLabel,
-    };
+    seenNormalizedLabels.add(normalizedLabel);
+    return candidate;
   });
 }
 
@@ -1162,14 +1401,25 @@ class FetchTimeoutError extends Error {
   }
 }
 
+class ResponseTooLargeError extends Error {
+  readonly status: number;
+  constructor(status: number, maxBytes: number) {
+    super(`Response exceeded maximum allowed size of ${maxBytes} bytes`);
+    this.name = "ResponseTooLargeError";
+    this.status = status;
+  }
+}
+
 type FetchJsonResult =
   | { kind: "ok"; status: number; json: unknown }
   | { kind: "http_error"; status: number }
-  | { kind: "invalid_json"; status: number };
+  | { kind: "invalid_json"; status: number }
+  | { kind: "too_large"; status: number };
 
 async function readResponseTextWithAbort(
   response: Response,
   signal: AbortSignal,
+  maxBytes: number,
 ): Promise<string> {
   const abortError = () =>
     signal.reason instanceof Error
@@ -1181,37 +1431,90 @@ async function readResponseTextWithAbort(
     throw abortError();
   }
 
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader.trim());
+    if (
+      Number.isInteger(declaredLength) &&
+      declaredLength > maxBytes
+    ) {
+      void response.body?.cancel().catch(() => {});
+      throw new ResponseTooLargeError(response.status, maxBytes);
+    }
+  }
+
   const body = response.body;
   if (!body) {
-    return response.text();
+    let rejectPending: ((error: unknown) => void) | null = null;
+    const onAbort = () => {
+      rejectPending?.(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const text = await new Promise<string>((resolve, reject) => {
+        rejectPending = reject;
+        response.text().then(resolve, reject);
+      });
+      if (signal.aborted) {
+        throw abortError();
+      }
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new ResponseTooLargeError(response.status, maxBytes);
+      }
+      return text;
+    } finally {
+      rejectPending = null;
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let result = "";
+  let totalBytes = 0;
 
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      reject(abortError());
-      void reader.cancel(signal.reason).catch(() => {});
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  let rejectActiveRead: ((error: unknown) => void) | null = null;
+  const onAbort = () => {
+    const err = abortError();
+    const pendingReject = rejectActiveRead;
+    rejectActiveRead = null;
+    pendingReject?.(err);
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  const readNextChunk = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (signal.aborted) {
+      return Promise.reject(abortError());
+    }
+    return new Promise((resolve, reject) => {
+      rejectActiveRead = reject;
+      reader.read().then(
+        (chunk) => {
+          rejectActiveRead = null;
+          resolve(chunk);
+        },
+        (error) => {
+          rejectActiveRead = null;
+          reject(error);
+        },
+      );
+    });
+  };
 
   try {
     while (true) {
-      if (signal.aborted) {
-        throw abortError();
-      }
-      const readPromise = reader.read();
-      readPromise.catch(() => {});
-      const chunk = await Promise.race([readPromise, abortPromise]);
+      const chunk = await readNextChunk();
       if (signal.aborted) {
         throw abortError();
       }
       if (chunk.done) {
         break;
+      }
+      totalBytes += chunk.value.byteLength;
+      if (totalBytes > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ResponseTooLargeError(response.status, maxBytes);
       }
       result += decoder.decode(chunk.value, { stream: true });
     }
@@ -1221,9 +1524,8 @@ async function readResponseTextWithAbort(
     result += decoder.decode();
     return result;
   } finally {
-    if (onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
+    rejectActiveRead = null;
+    signal.removeEventListener("abort", onAbort);
     try {
       reader.releaseLock();
     } catch {
@@ -1238,6 +1540,7 @@ async function fetchJsonWithTimeout(
   apiKey: string,
   callerSignal: AbortSignal,
   timeoutMs: number,
+  maxResponseBytes: number,
 ): Promise<FetchJsonResult> {
   const controller = new AbortController();
   let timedOut = false;
@@ -1275,6 +1578,7 @@ async function fetchJsonWithTimeout(
     const rawText = await readResponseTextWithAbort(
       response,
       controller.signal,
+      maxResponseBytes,
     );
     try {
       const json: unknown = JSON.parse(rawText);
@@ -1283,6 +1587,9 @@ async function fetchJsonWithTimeout(
       return { kind: "invalid_json", status: response.status };
     }
   } catch (error) {
+    if (error instanceof ResponseTooLargeError) {
+      return { kind: "too_large", status: error.status };
+    }
     if (timedOut) {
       throw new FetchTimeoutError(timeoutMs);
     }
@@ -1335,10 +1642,13 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
   readonly kind = "omniroute" as const;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
 
   constructor(options: OmniRouteAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxResponseBytes =
+      options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   }
 
   async collect(
@@ -1356,6 +1666,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         target.apiKey,
         options.signal,
         this.timeoutMs,
+        this.maxResponseBytes,
       );
     } catch (error) {
       if (options.signal.aborted && !(error instanceof FetchTimeoutError)) {
@@ -1394,6 +1705,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
       );
     }
 
+    if (statusFetch.kind === "too_large") {
+      return errorResult(
+        "OmniRoute /v1/me/status response exceeded maximum allowed size.",
+      );
+    }
+
     if (statusFetch.kind === "invalid_json") {
       return errorResult(
         "OmniRoute returned a non-JSON response for /v1/me/status.",
@@ -1429,14 +1746,14 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     // Use post-fetch timestamp so resetsAt values that elapsed during the HTTP
     // round-trip are normalized to null before being returned or cached.
     const completedNowMs = getNowMs();
-    const windows: UsageWindow[] = [];
+    const accountWindows: UsageWindow[] = [];
 
     if (primaryAccount && primaryAccount.available !== false && primaryAccount.quotas) {
       const effectiveProvider =
         expectedProvider !== "other"
           ? expectedProvider
           : canonicalizeProvider(primaryAccount.provider);
-      windows.push(
+      accountWindows.push(
         ...mapAccountQuotaWindows(
           effectiveProvider,
           primaryAccount.quotas,
@@ -1444,6 +1761,9 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         ),
       );
     }
+
+    const primaryAccountContributedWindows = accountWindows.length > 0;
+    const windows: UsageWindow[] = [...accountWindows];
 
     if (quotaEnrichment.kind === "ok") {
       windows.push(
@@ -1461,10 +1781,14 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
 
     if (uniqueWindows.length === 0) {
       if (primaryAccount && primaryAccount.available === false) {
-        return errorResult(
-          sanitizeUnavailableReason(primaryAccount.reason),
-          planLabel,
+        const unavailableMessage = sanitizeUnavailableReason(
+          primaryAccount.reason,
         );
+        const combinedMessage =
+          quotaEnrichment.kind === "error"
+            ? `${unavailableMessage} (${quotaEnrichment.message})`
+            : unavailableMessage;
+        return errorResult(combinedMessage, planLabel);
       }
       if (quotaEnrichment.kind === "error") {
         return errorResult(quotaEnrichment.message, planLabel);
@@ -1487,7 +1811,10 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
 
     return {
       accountKey: null,
-      observedAt: resolveObservedAt(primaryAccount, completedNowMs),
+      observedAt: resolveObservedAt(
+        primaryAccountContributedWindows ? primaryAccount : null,
+        completedNowMs,
+      ),
       usage: {
         status: "ok",
         plan: null,
@@ -1511,6 +1838,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         target.apiKey,
         signal,
         this.timeoutMs,
+        this.maxResponseBytes,
       );
       if (result.kind === "http_error") {
         if (result.status === 404) {
@@ -1519,6 +1847,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         return {
           kind: "error",
           message: `OmniRoute returned HTTP ${result.status} for /v1/me/quota/${providerSlug}.`,
+        };
+      }
+      if (result.kind === "too_large") {
+        return {
+          kind: "error",
+          message: `OmniRoute /v1/me/quota/${providerSlug} response exceeded maximum allowed size.`,
         };
       }
       if (result.kind === "invalid_json") {

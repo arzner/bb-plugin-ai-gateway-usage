@@ -254,10 +254,16 @@ export function resolveGatewayConfig(
   const discovered = settings.autoDiscoverLocalOmniRoute
     ? discoverLocalOmniRoute(discoveryOptions)
     : {
-        baseUrl: null,
-        codexKey: null,
-        claudeKey: null,
-        antigravityKey: null,
+        baseUrl: undefined,
+        hostUrlsAmbiguous: false,
+        providerUrls: {
+          codex: { baseUrl: undefined, tainted: false },
+          claude: { baseUrl: undefined, tainted: false },
+          antigravity: { baseUrl: undefined, tainted: false },
+        },
+        codexKey: undefined,
+        claudeKey: undefined,
+        antigravityKey: undefined,
         warnings: [],
       };
   warnings.push(...discovered.warnings);
@@ -271,12 +277,9 @@ export function resolveGatewayConfig(
     }
   }
 
-  const discoveredBaseUrl = discovered.baseUrl ?? null;
-  const defaultBaseUrl = explicitBaseUrl ?? discoveredBaseUrl;
-  const discoveredOriginMismatch =
-    explicitBaseUrl !== null &&
-    discoveredBaseUrl !== null &&
-    explicitBaseUrl !== discoveredBaseUrl;
+  const sharedHostUrl = !discovered.hostUrlsAmbiguous
+    ? (discovered.baseUrl ?? null)
+    : null;
 
   const builtInSpecs: ReadonlyArray<{
     id: string;
@@ -285,6 +288,11 @@ export function resolveGatewayConfig(
     label: string;
     explicitKey: string | null;
     discoveredKey: string | null;
+    discoveredUrlState: {
+      baseUrl?: string;
+      tainted: boolean;
+      reason?: "conflict" | "invalid" | "ambiguous_host";
+    };
   }> = [
     {
       id: "omniroute:codex",
@@ -293,6 +301,7 @@ export function resolveGatewayConfig(
       label: "Codex (OmniRoute)",
       explicitKey: trimNonEmpty(settings.omnirouteCodexKey),
       discoveredKey: discovered.codexKey ?? null,
+      discoveredUrlState: discovered.providerUrls.codex,
     },
     {
       id: "omniroute:claude-code",
@@ -301,6 +310,7 @@ export function resolveGatewayConfig(
       label: "Claude Code (OmniRoute)",
       explicitKey: trimNonEmpty(settings.omnirouteClaudeKey),
       discoveredKey: discovered.claudeKey ?? null,
+      discoveredUrlState: discovered.providerUrls.claude,
     },
     {
       id: "omniroute:acp-antigravity",
@@ -309,38 +319,85 @@ export function resolveGatewayConfig(
       label: "Antigravity (OmniRoute)",
       explicitKey: trimNonEmpty(settings.omnirouteAntigravityKey),
       discoveredKey: discovered.antigravityKey ?? null,
+      discoveredUrlState: discovered.providerUrls.antigravity,
     },
   ];
 
   const targetMap = new Map<string, GatewayKeyTarget>();
   let anyKeyWithoutBaseUrl = false;
   const skippedMismatchedDiscovered: string[] = [];
+  const skippedAmbiguousDiscovered: string[] = [];
 
   for (const spec of builtInSpecs) {
-    let apiKey: string | null = spec.explicitKey;
-    if (!apiKey && spec.discoveredKey) {
-      if (discoveredOriginMismatch) {
+    if (spec.explicitKey) {
+      const resolvedBaseUrl =
+        explicitBaseUrl ?? spec.discoveredUrlState.baseUrl ?? sharedHostUrl;
+      if (!resolvedBaseUrl) {
+        anyKeyWithoutBaseUrl = true;
+        continue;
+      }
+      targetMap.set(spec.id, {
+        id: spec.id,
+        adapter: "omniroute",
+        providerId: spec.providerId,
+        gatewayProviderHint: spec.gatewayProviderHint,
+        label: spec.label,
+        baseUrl: resolvedBaseUrl,
+        apiKey: spec.explicitKey,
+      });
+      continue;
+    }
+
+    if (!spec.discoveredKey) {
+      continue;
+    }
+
+    if (spec.discoveredUrlState.tainted) {
+      skippedAmbiguousDiscovered.push(spec.id);
+      continue;
+    }
+
+    const providerDiscoveredUrl = spec.discoveredUrlState.baseUrl ?? null;
+    if (explicitBaseUrl !== null) {
+      if (
+        providerDiscoveredUrl !== null &&
+        providerDiscoveredUrl !== explicitBaseUrl
+      ) {
         skippedMismatchedDiscovered.push(spec.id);
         continue;
       }
-      apiKey = spec.discoveredKey;
-    }
-    if (!apiKey) {
+      targetMap.set(spec.id, {
+        id: spec.id,
+        adapter: "omniroute",
+        providerId: spec.providerId,
+        gatewayProviderHint: spec.gatewayProviderHint,
+        label: spec.label,
+        baseUrl: explicitBaseUrl,
+        apiKey: spec.discoveredKey,
+      });
       continue;
     }
-    if (!defaultBaseUrl) {
+
+    if (!providerDiscoveredUrl) {
       anyKeyWithoutBaseUrl = true;
       continue;
     }
+
     targetMap.set(spec.id, {
       id: spec.id,
       adapter: "omniroute",
       providerId: spec.providerId,
       gatewayProviderHint: spec.gatewayProviderHint,
       label: spec.label,
-      baseUrl: defaultBaseUrl,
-      apiKey,
+      baseUrl: providerDiscoveredUrl,
+      apiKey: spec.discoveredKey,
     });
+  }
+
+  if (skippedAmbiguousDiscovered.length > 0) {
+    warnings.push(
+      `Skipped auto-discovered local OmniRoute key(s) (${skippedAmbiguousDiscovered.join(", ")}) because local gateway URL configuration is conflicting, invalid, or ambiguous across providers. Configure explicit secret key settings and omnirouteBaseUrl.`,
+    );
   }
 
   if (skippedMismatchedDiscovered.length > 0) {
@@ -349,6 +406,7 @@ export function resolveGatewayConfig(
     );
   }
 
+  const extraDefaultBaseUrl = explicitBaseUrl ?? sharedHostUrl;
   const rawExtra = settings.extraTargetsJson.trim();
   if (rawExtra.length > 0 && rawExtra !== "[]") {
     let parsedJson: unknown;
@@ -368,12 +426,22 @@ export function resolveGatewayConfig(
         for (const entry of parsed.data) {
           const resolvedBaseUrl = entry.baseUrl
             ? normalizeGatewayBaseUrl(entry.baseUrl)
-            : defaultBaseUrl;
+            : extraDefaultBaseUrl;
           if (!resolvedBaseUrl) {
             anyKeyWithoutBaseUrl = true;
-            warnings.push(
-              `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
-            );
+            if (
+              !entry.baseUrl &&
+              explicitBaseUrl === null &&
+              discovered.hostUrlsAmbiguous
+            ) {
+              warnings.push(
+                `Skipped target "${entry.id}": multiple or invalid local gateway URLs were discovered; set baseUrl on the extra target or configure omnirouteBaseUrl.`,
+              );
+            } else {
+              warnings.push(
+                `Skipped target "${entry.id}": no baseUrl configured or discovered.`,
+              );
+            }
             continue;
           }
 
