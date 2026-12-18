@@ -1,20 +1,98 @@
 # AI Gateway Usage (`bb-plugin-ai-gateway-usage`)
 
-Show AI gateway subscription windows, quota shares, and virtual-key spend directly in BB's built-in **Provider usage** card.
+Show AI gateway subscription windows, quota shares, and virtual-key spend directly in BB's built-in **Provider usage** card (`provider-usage.v1`).
 
 When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect through a central AI gateway using virtual API keys instead of host-local upstream OAuth tokens, BB's built-in local CLI collectors report `unauthenticated`. **AI Gateway Usage** bridges that gap natively through BB's `provider-usage.v1` contract — without cluttering the sidebar footer with duplicate icons and without placing gateway admin credentials on client machines.
 
-## Planned Gateway Adapters & Roadmap
+## Features
 
-- **v0.1.0 — OmniRoute (`v3.8.55+`)**:
-  - Upstream OAuth subscription windows (`5h`, `7d`, and model-family windows for OpenAI Codex, Anthropic Claude Code, and Google Antigravity) via key-scoped `GET /v1/me/status` (`self:usage` + `self:account-quota`).
-  - Per-key Quota Share pool attribution (`fairShare`, `consumed`, `remaining`) and model-specific weekly windows via `GET /v1/me/quota/{provider}` when `QUOTA_SELF_PANEL` is enabled.
-  - Per-key USD / token / request budgets (`limits[]`) and 7-day list-price spend badges.
-- **v0.2.0+ — Multi-Gateway Expansion**:
-  - **LiteLLM AI Gateway**: virtual-key spend, `max_budget`, `budget_duration`, and `budget_reset_at` via self-service `GET /key/info`.
-  - **OpenRouter**: key spend, credit cap, and reset window via `GET /api/v1/key`.
-  - **New-API / One-API & Bifrost**: key-scoped quota and billing adapters.
+- **Native BB Provider usage integration**: Exposes all configured gateway targets under a single shared source (`AI Gateway`) via `provider-usage.v1` (`scope: { kind: "shared" }`), displaying BB's native provider tabs, icons, and warning/critical badges for `codex`, `claude-code`, and `acp-antigravity`.
+- **OmniRoute (`v3.8.55+`) adapter**:
+  - Upstream OAuth subscription windows (`5h`, `7d`, and model-family windows such as Gemini, Claude/GPT, Code Review, and Spark) via key-scoped `GET /v1/me/status`.
+  - Optional per-key Quota Share pool attribution (`Share 5h`, `Share 7d`) and model-specific weekly windows via `GET /v1/me/quota/{provider}` when `QUOTA_SELF_PANEL=true` (graceful `404` fallback when disabled).
+  - Non-minute per-key budgets (`Key 1d`, `Key 7d`, `Key 30d`) with expandable USD cent breakdowns and formatted `planLabel` badges (for example, `Max 5x · 7d $1.42`).
+- **Least-privilege & resilient by design**:
+  - Server-side BB secret settings (`secret: true`) plus optional zero-config local discovery of `0600` runtime files (`lstat` + `O_NOFOLLOW` + UID and symlink verification across the file and parent path segments).
+  - Strict Zod boundary parsing, explicit `15s` request timeouts, `60s` in-memory caching with `5s` anti-burst refresh floor, in-flight request deduplication, past-reset timestamp normalization (`resetsAt: null`), and actionable error states (never reporting missing or failed quota readings as `0%`).
+- **Modular multi-gateway core**: Built around `GatewayUsageAdapter` and `GatewayAdapterRegistry` so future adapters (`LiteLLM`, `OpenRouter`, etc.) render side-by-side inside the same shared source.
 
-## Architecture & Design Specification
+## Installation
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the verified BB `0.52.0` `provider-usage.v1` contract schemas, UI rendering rules, multi-gateway adapter interface, and exact `OmniRoute v3.8.55` payload mappings.
+Install directly from GitHub in BB (`0.52.0+`):
+
+```sh
+bb plugin install https://github.com/arzner/bb-plugin-ai-gateway-usage
+```
+
+Or install a tagged release range:
+
+```sh
+bb plugin install git:https://github.com/arzner/bb-plugin-ai-gateway-usage.git@^0.1.0
+```
+
+## OmniRoute Least-Privilege Setup
+
+Never store gateway admin, master, or `manage` tokens on client BB machines.
+
+1. **Virtual API key scopes in OmniRoute (`v3.8.55+`)**:
+   - `self:usage` (required): grants read-only access to `GET /v1/me/status` (`usage`, `limits[]`) and, when `QUOTA_SELF_PANEL=true`, `GET /v1/me/quota/{provider}`.
+   - `self:account-quota` (recommended): narrow read-only scope (outside management scopes) that includes masked upstream `accountQuotas[]` for the key's `allowedConnections`.
+2. **Reverse-proxy hardening**:
+   - Client hosts only need access to `/v1/*` — keep `/api/*` and `/dashboard/*` inaccessible from client machines.
+   - If you enable `QUOTA_SELF_PANEL=true` on OmniRoute, restrict `/v1/me/*` (and `/api/v1/me/*`) on your reverse proxy to `GET` and `HEAD` for non-admin clients so `PATCH /v1/me/quota/{provider}` cannot be invoked from client hosts.
+
+## Configuration
+
+Configure secret virtual keys (`omnirouteCodexKey`, `omnirouteClaudeKey`, `omnirouteAntigravityKey`) in the BB UI under **Settings → Installed plugins → AI Gateway Usage** (or via local `0600` runtime files) so credentials are never passed on CLI arguments or saved in shell history.
+
+Non-secret settings can be configured in the UI or via the BB CLI:
+
+```sh
+bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com
+bb plugin config ai-gateway-usage set sourceLabel "AI Gateway"
+```
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `sourceLabel` | `string` | `"AI Gateway"` | Source label shown in the Provider usage dropdown. |
+| `autoDiscoverLocalOmniRoute` | `boolean` | `true` | Auto-discover local `0600` OmniRoute key files on the BB server host when explicit settings are empty. |
+| `omnirouteBaseUrl` | `string` | `""` | Gateway base URL (`http://` or `https://`, no embedded credentials). Trailing `/v1`, `/api/v1`, or `/v1beta` segments are stripped automatically. |
+| `omnirouteCodexKey` | `secret` | — | Virtual API key for OpenAI Codex (`codex`). |
+| `omnirouteClaudeKey` | `secret` | — | Virtual API key for Anthropic Claude Code (`claude-code`). |
+| `omnirouteAntigravityKey` | `secret` | — | Virtual API key for Google Antigravity ACP (`acp-antigravity`). |
+| `extraTargetsJson` | `string` (JSON) | `"[]"` | Optional JSON array of additional targets referencing a `keySetting` or an absolute `0600` `keyFile` (plus optional `keyEnvVar`). Never embed raw API keys here. |
+
+Explicit BB settings always take precedence over auto-discovered values.
+
+### Zero-Config Local `0600` Discovery
+
+When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server user's home directory without following symlinks on either the file or any parent directory:
+
+- `~/.config/bb/omniroute-runtime.env` (must be owned by the current UID and mode `0600` or `0400`): reads `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), and gateway URLs from `OMNIROUTE_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
+- `~/.config/bb/omniroute-claude.key` (must be owned by the current UID and mode `0600` or `0400`): reads a single-line raw virtual key for `claude-code`.
+- `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked): parses the active `base_url` with a fail-closed TOML v1.0 parser so per-provider gateway attribution and cross-provider origin conflicts are always enforced.
+
+Files with permissions wider than `0600` (such as `0644` for secret files or group/world-writable `config.toml`), symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
+
+## Architecture & Specification
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the verified BB `0.52.0` `provider-usage.v1` contract schemas, UI rendering rules, multi-gateway adapter interface, and `OmniRoute v3.8.55` payload mappings.
+
+## Development & Verification
+
+```sh
+npm ci
+npm test
+npm run typecheck
+bb plugin types --check
+bb plugin build
+bb plugin publish --check
+npm run livecheck
+```
+
+`npm run livecheck` launches a local mock OmniRoute server on an ephemeral loopback port, loads the built `dist/server.js` artifact inside `@get-bb/plugin-sdk/testing`, and verifies all three providers (`codex`, `claude-code`, `acp-antigravity`) and secret non-leakage without touching any live BB instance.
+
+## Roadmap
+
+- **v0.1.0**: `provider-usage.v1` bridge, OmniRoute (`v3.8.55+`) adapter, least-privilege configuration, local `0600` auto-discovery, agent skill, and CI/release pipeline.
+- **v0.2.0+**: Additional self-service adapters for **LiteLLM** (`GET /key/info`), **OpenRouter** (`GET /api/v1/key`), **New-API / One-API**, and **Bifrost**.

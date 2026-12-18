@@ -1,0 +1,64 @@
+{
+  "name": "bb-plugin-ai-gateway-usage",
+  "version": "0.1.0",
+  "description": "Show AI gateway subscription windows, quota shares, and virtual-key spend in BB's Provider usage card. Supports OmniRoute.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Alexander Arzner",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arzner/bb-plugin-ai-gateway-usage.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "omniroute",
+    "ai-gateway",
+    "quota",
+    "usage",
+    "virtual-key",
+    "claude-code",
+    "codex",
+    "antigravity"
+  ],
+  "engines": {
+    "bb": ">=0.52.0",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "AI Gateway Usage",
+    "description": "Show AI gateway subscription windows, quota shares, and virtual-key spend in BB's Provider usage card. Supports OmniRoute.",
+    "branding": {
+      "icon": "ChartColumn"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "token-usage-and-limits",
+    "secondaryCategories": [
+      "agents-and-providers"
+    ]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "livecheck": "node tools/livecheck.mjs"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.10.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4"
+  }
+}
