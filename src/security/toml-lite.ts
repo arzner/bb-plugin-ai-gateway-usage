@@ -1010,7 +1010,9 @@ export function parseToml(content: string | Uint8Array): TomlParseResult {
   try {
     const text =
       content instanceof Uint8Array
-        ? new TextDecoder("utf-8", { fatal: true }).decode(content)
+        ? // Keep the BOM in the decoded text: the parser strips exactly one
+          // leading BOM, so string and byte inputs behave identically.
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content)
         : content;
     const parser = new TomlParser(text);
     return { ok: true, value: parser.parse() };

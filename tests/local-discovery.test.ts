@@ -1501,3 +1501,56 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     }
   });
 });
+
+describe("byte order mark handling", () => {
+  const BOM = "\uFEFF";
+  const BOM_BYTES = [0xef, 0xbb, 0xbf];
+  const doc = 'base_url = "https://gateway.example.com/v1"\n';
+
+  it("parseToml strips exactly one BOM for string and byte input alike", () => {
+    const docBytes = [...Buffer.from(doc, "utf8")];
+
+    for (const input of [doc, Uint8Array.from(docBytes)]) {
+      expect(parseToml(input).ok).toBe(true);
+    }
+
+    const singleString = parseToml(`${BOM}${doc}`);
+    const singleBytes = parseToml(Uint8Array.from([...BOM_BYTES, ...docBytes]));
+    expect(singleString.ok).toBe(true);
+    expect(singleBytes).toEqual(singleString);
+
+    const doubleString = parseToml(`${BOM}${BOM}${doc}`);
+    const doubleBytes = parseToml(
+      Uint8Array.from([...BOM_BYTES, ...BOM_BYTES, ...docBytes]),
+    );
+    expect(doubleString.ok).toBe(false);
+    expect(doubleBytes.ok).toBe(false);
+  });
+
+  it("readRestrictedLocalFile keeps the BOM so parsers strip it exactly once", () => {
+    const dir = makeTempDir();
+    const single = path.join(dir, "single.toml");
+    const double = path.join(dir, "double.toml");
+    fs.writeFileSync(single, `${BOM}${doc}`, { mode: 0o600 });
+    fs.writeFileSync(double, `${BOM}${BOM}${doc}`, { mode: 0o600 });
+
+    const singleRead = readRestrictedLocalFile(single);
+    const doubleRead = readRestrictedLocalFile(double);
+    expect(singleRead.ok && singleRead.content).toBe(`${BOM}${doc}`);
+    expect(doubleRead.ok && doubleRead.content).toBe(`${BOM}${BOM}${doc}`);
+
+    if (!singleRead.ok || !doubleRead.ok) {
+      throw new Error("expected both reads to succeed");
+    }
+    expect(parseCodexConfigBaseUrlDetailed(singleRead.content)).toMatchObject({
+      baseUrl: "https://gateway.example.com",
+      invalid: false,
+    });
+    expect(parseCodexConfigBaseUrlDetailed(doubleRead.content).invalid).toBe(true);
+
+    expect(parseDotenvDetailed(`${BOM}OMNIROUTE_API_KEY=sk-x\n`)).toEqual({
+      ok: true,
+      vars: { OMNIROUTE_API_KEY: "sk-x" },
+    });
+  });
+});

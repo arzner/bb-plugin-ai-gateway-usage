@@ -506,9 +506,12 @@ export function readRestrictedLocalFile(
 
     let content: string;
     try {
-      content = new TextDecoder("utf-8", { fatal: true }).decode(
-        Buffer.concat(chunks, totalRead),
-      );
+      // Return the file content verbatim (including a leading BOM); the
+      // TOML and dotenv parsers each strip exactly one leading BOM.
+      content = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(Buffer.concat(chunks, totalRead));
     } catch {
       return {
         ok: false,
