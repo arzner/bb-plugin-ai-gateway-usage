@@ -10,7 +10,7 @@ const O_NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
 const O_DIRECTORY = fs.constants.O_DIRECTORY ?? 0;
 
 export interface ReadLocalFileOptions {
-  /** Require `(mode & 0o077) === 0` (owner-only permissions such as `0600` or `0400`). Defaults to `true`. */
+  /** Require the permission bits to be exactly `0600` or `0400`. Defaults to `true`. */
   requireStrictPermissions?: boolean;
   /** When `requireStrictPermissions` is `false`, reject group- or world-writable files (`(mode & 0o022) !== 0`). */
   rejectGroupWorldWritable?: boolean;
@@ -148,12 +148,17 @@ function checkFileMode(
   requireStrictPermissions: boolean,
   rejectGroupWorldWritable: boolean,
 ): { ok: true } | { ok: false; reason: "permissive_mode"; message: string } {
-  if (requireStrictPermissions && (mode & 0o077) !== 0) {
-    const octal = (mode & 0o777).toString(8).padStart(4, "0");
+  const permissionBits = mode & 0o7777;
+  if (
+    requireStrictPermissions &&
+    permissionBits !== 0o600 &&
+    permissionBits !== 0o400
+  ) {
+    const octal = permissionBits.toString(8).padStart(4, "0");
     return {
       ok: false,
       reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are too permissive (expected 0600 or stricter)`,
+      message: `Refusing to read ${filePath}: permissions ${octal} are not allowed (expected 0600 or 0400)`,
     };
   }
   if (!requireStrictPermissions && rejectGroupWorldWritable && (mode & 0o022) !== 0) {
@@ -875,11 +880,17 @@ function resolveCandidateUrls(
   return { baseUrl: undefined, conflict: false, invalid };
 }
 
+/**
+ * A provider only ever uses its own discovered URL: the provider-specific
+ * variable or the explicitly shared `OMNIROUTE_BASE_URL` (both are part of
+ * `direct`). It never inherits another provider's URL; without a URL of its
+ * own it reports none, so only an explicit `omnirouteBaseUrl` can supply one.
+ * `blocked` marks a provider whose own configuration rules out the gateway
+ * (Codex with an explicit `model_provider` that has no `base_url`).
+ */
 function finalizeProviderUrlState(
   direct: CandidateUrlResolution,
-  sharedHostUrl: string | undefined,
-  hostUrlsAmbiguous: boolean,
-  allowSharedFallback = true,
+  blocked = false,
 ): DiscoveredProviderUrlState {
   if (direct.conflict) {
     return { baseUrl: undefined, tainted: true, reason: "conflict" };
@@ -890,15 +901,7 @@ function finalizeProviderUrlState(
   if (direct.baseUrl !== undefined) {
     return { baseUrl: direct.baseUrl, tainted: false };
   }
-  if (!allowSharedFallback) {
-    return sharedHostUrl !== undefined || hostUrlsAmbiguous
-      ? { baseUrl: undefined, tainted: true, reason: "ambiguous_host" }
-      : { baseUrl: undefined, tainted: false };
-  }
-  if (!hostUrlsAmbiguous && sharedHostUrl !== undefined) {
-    return { baseUrl: sharedHostUrl, tainted: false };
-  }
-  if (hostUrlsAmbiguous) {
+  if (blocked) {
     return { baseUrl: undefined, tainted: true, reason: "ambiguous_host" };
   }
   return { baseUrl: undefined, tainted: false };
@@ -1034,28 +1037,25 @@ export function discoverLocalOmniRoute(
   ]);
   const anyInvalid = hostAll.invalid || codexConfigInvalid || codexToml.invalid;
   const hostUrlsAmbiguous = hostAll.conflict || anyInvalid;
-  const sharedHostUrl = !hostUrlsAmbiguous ? hostAll.baseUrl : undefined;
+  // Only the explicitly shared OMNIROUTE_BASE_URL may serve targets that are not
+  // tied to one provider; a provider-specific URL is never shared.
+  const explicitShared = resolveCandidateUrls([envVars.OMNIROUTE_BASE_URL]);
+  const sharedHostUrl = !hostUrlsAmbiguous ? explicitShared.baseUrl : undefined;
 
   // If ~/.codex/config.toml explicitly selected a model_provider whose table defines
-  // no base_url (e.g. built-in OpenAI), do not inherit another provider's URL.
-  const allowCodexSharedFallback = !codexToml.hasExplicitModelProvider;
+  // no base_url (e.g. built-in OpenAI), Codex does not talk to the gateway: keep
+  // the discovered Codex key off any gateway URL found on this host.
+  const codexBlocked =
+    codexToml.hasExplicitModelProvider &&
+    (hostAll.baseUrl !== undefined || hostUrlsAmbiguous);
 
   return {
     baseUrl: sharedHostUrl,
     hostUrlsAmbiguous,
     providerUrls: {
-      codex: finalizeProviderUrlState(
-        directCodex,
-        sharedHostUrl,
-        hostUrlsAmbiguous,
-        allowCodexSharedFallback,
-      ),
-      claude: finalizeProviderUrlState(directClaude, sharedHostUrl, hostUrlsAmbiguous),
-      antigravity: finalizeProviderUrlState(
-        directAntigravity,
-        sharedHostUrl,
-        hostUrlsAmbiguous,
-      ),
+      codex: finalizeProviderUrlState(directCodex, codexBlocked),
+      claude: finalizeProviderUrlState(directClaude),
+      antigravity: finalizeProviderUrlState(directAntigravity),
     },
     codexKey,
     claudeKey,

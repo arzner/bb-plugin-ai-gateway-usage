@@ -226,7 +226,8 @@ export interface GatewayUsageAdapter {
 
 #### C. Per-Key Budgets (`limits[]`) & Spend Summary Badge (`planLabel`)
 - Append any active non-minute `limits[]` entry (`daily` / `weekly` / `monthly`) as a `kind: "custom"` window (`label: "Key 1d"` / `"Key 7d"` / `"Key 30d"`), setting `usedPercent: (entry.used / entry.limit) * 100` and, when `entry.metric === "usd"`, `cost: { usedUsdCents: Math.round(entry.used * 100), limitUsdCents: Math.round(entry.limit * 100) }`.
-- Format human-readable plan names (`"default_claude_max_5x"` -> `"Max 5x"`, `"prolite"` -> `"Prolite"`, `"Ultra"` -> `"Ultra"`) and combine with 7-day list-price spend in `planLabel` (e.g. `"Max 5x · 7d $1.42"`, or `"7d $0.26"` when no upstream plan is reported).
+- Format human-readable plan names (`"default_claude_max_5x"` -> `"Max 5x"`, `"prolite"` -> `"Prolite"`, `"Ultra"` -> `"Ultra"`) and combine with 7-day list-price spend in `planLabel` (e.g. `"Max 5x · 7d $1.42"`, or `"7d $0.26"` when no upstream plan is reported). When `usage.weekly.unpricedRequests > 0` the sum only covers priced requests and is shown as a lower bound (`"7d ≥$1.42"`).
+- A quota entry whose `remainingPercentage` is outside `0..100` is a broken reading: the payload is rejected and the resource reports an error instead of a made-up percentage.
 - If `accountQuotas` is omitted (because `self:account-quota` is not yet granted on the key) **and** `limits[]` is empty, return a clear informational window or message guiding the operator to grant `self:account-quota` (or configure a key budget), while still surfacing the 7-day spend in `planLabel`.
 
 ---
@@ -236,7 +237,7 @@ export interface GatewayUsageAdapter {
 ### 5.1 Plugin Settings (`bb.settings.define`)
 - `sourceLabel`: `string` (default `"AI Gateway"`, displayed in the top-right source picker of **Provider usage**).
 - `autoDiscoverLocalOmniRoute`: `boolean` (default `true` — inspects standard `0600` local runtime files on the BB server host when explicit keys are left blank).
-- `omnirouteBaseUrl`: `string` (default `""`, falls back to discovered `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `~/.codex/config.toml` `base_url` origin).
+- `omnirouteBaseUrl`: `string` (default `""`). When empty, each provider uses only its own discovered origin: `OMNIROUTE_BASE_URL` (explicitly shared by all providers) or its provider-specific variable (`OPENAI_BASE_URL` / `~/.codex/config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity). A key never inherits another provider's URL; a provider without one is skipped with a warning.
 - `omnirouteCodexKey`: `string`, `secret: true`
 - `omnirouteClaudeKey`: `string`, `secret: true`
 - `omnirouteAntigravityKey`: `string`, `secret: true`
@@ -244,10 +245,11 @@ export interface GatewayUsageAdapter {
 
 ### 5.2 Safe Local Auto-Discovery Rules (Zero-Config on Standard BB Hosts)
 When `autoDiscoverLocalOmniRoute` is enabled on the BB server host:
-1. Check regular files owned by the current UID with `lstat` (reject symlinks on file and parent directories; require mode `(mode & 0o077) === 0` i.e. `0600`/`0400` for key files):
+1. Check regular files owned by the current UID with `lstat` (reject symlinks on file and parent directories; require the permission bits to be exactly `0600` or `0400` for key files):
    - `~/.config/bb/omniroute-runtime.env` -> `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), `GOOGLE_GEMINI_BASE_URL` (gateway origin).
    - `~/.config/bb/omniroute-claude.key` -> raw virtual key (`claude-code`).
 2. Explicit secret settings in `bb.settings` always override auto-discovered keys.
+3. A secret key setting is only ever sent to one gateway origin. When its built-in target is registered, extra targets that use the same `keySetting` must resolve to the same origin; otherwise all extra targets of that setting must agree on one origin, or they are all rejected.
 
 ---
 

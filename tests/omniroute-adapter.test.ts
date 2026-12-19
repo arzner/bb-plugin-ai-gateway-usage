@@ -1656,3 +1656,74 @@ describe("OmniRouteUsageAdapter", () => {
     }
   });
 });
+
+describe("OmniRouteUsageAdapter reading validation", () => {
+  const agyTarget = makeTarget({
+    id: "omniroute:antigravity",
+    providerId: "acp-antigravity",
+    gatewayProviderHint: "agy",
+    label: "Antigravity (OmniRoute)",
+  });
+
+  async function collectStatus(body: unknown) {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async () => jsonResponse(body),
+    });
+    return adapter.collect(agyTarget, {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+  }
+
+  function statusWithQuota(quota: Record<string, unknown>, weekly: unknown) {
+    return {
+      apiKey: { id: "key-agy", name: "Antigravity Key" },
+      usage: { weekly },
+      limits: [],
+      accountQuotas: [
+        {
+          provider: "agy",
+          connectionId: "conn-agy-1",
+          plan: "Ultra",
+          quotas: { gemini_session: { ...quota, resetAt: FUTURE_5H } },
+        },
+      ],
+    };
+  }
+
+  it("reports an error instead of 0% for a remainingPercentage outside 0..100", async () => {
+    for (const remainingPercentage of [120, -5]) {
+      const result = await collectStatus(
+        statusWithQuota({ remainingPercentage }, { listPriceUsd: 1 }),
+      );
+      expect(result.usage.status).toBe("error");
+    }
+
+    const valid = await collectStatus(
+      statusWithQuota({ remainingPercentage: 75 }, { listPriceUsd: 1 }),
+    );
+    expect(valid.usage.status).toBe("ok");
+    if (valid.usage.status === "ok") {
+      expect(valid.usage.windows[0]?.usedPercent).toBe(25);
+    }
+  });
+
+  it("marks the 7-day spend as a lower bound when some requests are unpriced", async () => {
+    const incomplete = await collectStatus(
+      statusWithQuota(
+        { usedPercentage: 10 },
+        { listPriceUsd: 0, costUsd: 0, requests: 3, unpricedRequests: 3 },
+      ),
+    );
+    expect(incomplete.usage.planLabel).toBe("Ultra · 7d ≥$0.00");
+
+    const complete = await collectStatus(
+      statusWithQuota(
+        { usedPercentage: 10 },
+        { listPriceUsd: 1.5, requests: 3, unpricedRequests: 0 },
+      ),
+    );
+    expect(complete.usage.planLabel).toBe("Ultra · 7d $1.50");
+  });
+});

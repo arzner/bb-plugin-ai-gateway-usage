@@ -170,7 +170,13 @@ export function formatPlanName(
   return parts.join(" ");
 }
 
-function extractWeeklySpendUsd(status: OmniRouteStatusResponse): number | null {
+export interface WeeklySpend {
+  usd: number;
+  /** True when some requests had no known price, so `usd` is a lower bound. */
+  incomplete: boolean;
+}
+
+function extractWeeklySpend(status: OmniRouteStatusResponse): WeeklySpend | null {
   const weekly = status.usage?.weekly;
   if (!weekly) {
     return null;
@@ -181,18 +187,27 @@ function extractWeeklySpendUsd(status: OmniRouteStatusResponse): number | null {
     Number.isFinite(candidate) &&
     candidate >= 0
   ) {
-    return candidate;
+    return {
+      usd: candidate,
+      incomplete: (weekly.unpricedRequests ?? 0) > 0,
+    };
   }
   return null;
 }
 
+/**
+ * Combine the plan name with the 7-day spend. An incomplete spend (some
+ * requests unpriced) is shown as a lower bound, e.g. `7d ≥$1.42`.
+ */
 export function formatPlanLabel(
   rawPlan: OmniRoutePlanValue | undefined,
-  weeklySpendUsd: number | null,
+  weeklySpend: WeeklySpend | null,
 ): string | null {
   const plan = formatPlanName(rawPlan);
   const spend =
-    weeklySpendUsd !== null ? `7d $${weeklySpendUsd.toFixed(2)}` : null;
+    weeklySpend !== null
+      ? `7d ${weeklySpend.incomplete ? "≥" : ""}$${weeklySpend.usd.toFixed(2)}`
+      : null;
   if (plan && spend) {
     return `${plan} · ${spend}`;
   }
@@ -210,7 +225,7 @@ function resolveQuotaUsedPercent(entry: OmniRouteQuotaEntry): number | null {
     typeof entry.remainingPercentage === "number" &&
     Number.isFinite(entry.remainingPercentage)
   ) {
-    return roundPercent(Math.max(0, 100 - entry.remainingPercentage));
+    return roundPercent(100 - entry.remainingPercentage);
   }
   if (
     typeof entry.used === "number" &&
@@ -1770,8 +1785,8 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         : (status.accountQuotas?.filter(
             (account) => canonicalizeProvider(account.provider) === expectedProvider,
           ).length ?? 0);
-    const weeklySpendUsd = extractWeeklySpendUsd(status);
-    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpendUsd);
+    const weeklySpend = extractWeeklySpend(status);
+    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend);
 
     let quotaEnrichment: QuotaEnrichmentResult = { kind: "disabled" };
     if (expectedProvider === "claude" || expectedProvider === "codex") {
@@ -1836,8 +1851,8 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         return errorResult(quotaEnrichment.message, planLabel);
       }
       const spendNote =
-        weeklySpendUsd !== null
-          ? ` Active 7d spend: $${weeklySpendUsd.toFixed(2)}.`
+        weeklySpend !== null
+          ? ` Active 7d spend: ${weeklySpend.incomplete ? "at least " : ""}$${weeklySpend.usd.toFixed(2)}.`
           : "";
       if (status.accountQuotas === undefined) {
         return errorResult(

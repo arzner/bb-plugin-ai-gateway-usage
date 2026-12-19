@@ -1158,3 +1158,105 @@ describe("AI Gateway Usage plugin server integration", () => {
     await service3.dispose();
   });
 });
+
+describe("UsageService binding persistence failures", () => {
+  it("retries an unsaved binding on dispose and reports the failure without secrets", async () => {
+    const store = new Map<string, unknown>();
+    let failSets = 1;
+    const kv = {
+      async get<T>(key: string): Promise<T | undefined> {
+        return store.get(key) as T | undefined;
+      },
+      async set(key: string, value: unknown): Promise<void> {
+        if (failSets > 0) {
+          failSets -= 1;
+          throw new Error("disk full: sk-secret-must-not-leak");
+        }
+        store.set(key, structuredClone(value));
+      },
+      async delete(key: string): Promise<void> {
+        store.delete(key);
+      },
+      async list(): Promise<string[]> {
+        return [...store.keys()];
+      },
+    };
+    const config = () => ({
+      sourceLabel: "AI Gateway",
+      targets: [
+        {
+          id: "omniroute:codex",
+          adapter: "omniroute" as const,
+          providerId: "codex",
+          gatewayProviderHint: "codex",
+          label: "Codex (OmniRoute)",
+          baseUrl: "https://gateway.example.com",
+          apiKey: "sk-key-stable",
+        },
+      ],
+    });
+    const registry = new GatewayAdapterRegistry([
+      new OmniRouteUsageAdapter({ fetchImpl: async () => okCodexStatus() }),
+    ]);
+
+    // The first write fails; the plugin reloads before any successful measurement.
+    const errors: string[] = [];
+    const service1 = new UsageService({
+      registry,
+      getConfig: config,
+      kv,
+      onPersistError: (message) => errors.push(message),
+    });
+    await service1.init();
+    const id1 = service1.listResources().resources[0]!.id;
+    expect(store.size).toBe(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).not.toContain("sk-");
+    await service1.dispose();
+    expect(store.size).toBe(1);
+
+    const service2 = new UsageService({ registry, getConfig: config, kv });
+    await service2.init();
+    expect(service2.listResources().resources[0]!.id).toBe(id1);
+    await service2.dispose();
+  });
+
+  it("reports when the binding still cannot be saved on dispose", async () => {
+    const kv = {
+      async get<T>(): Promise<T | undefined> {
+        return undefined;
+      },
+      async set(): Promise<void> {
+        throw new Error("read-only storage");
+      },
+      async delete(): Promise<void> {},
+      async list(): Promise<string[]> {
+        return [];
+      },
+    };
+    const errors: string[] = [];
+    const service = new UsageService({
+      registry: new GatewayAdapterRegistry([
+        new OmniRouteUsageAdapter({ fetchImpl: async () => okCodexStatus() }),
+      ]),
+      getConfig: () => ({
+        sourceLabel: "AI Gateway",
+        targets: [
+          {
+            id: "omniroute:codex",
+            adapter: "omniroute" as const,
+            providerId: "codex",
+            label: "Codex (OmniRoute)",
+            baseUrl: "https://gateway.example.com",
+            apiKey: "sk-key",
+          },
+        ],
+      }),
+      kv,
+      onPersistError: (message) => errors.push(message),
+    });
+    await service.init();
+    await service.dispose();
+    expect(errors).toHaveLength(2);
+  });
+});

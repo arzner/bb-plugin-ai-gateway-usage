@@ -72,7 +72,9 @@ When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server u
 - `~/.config/bb/omniroute-claude.key` (must be owned by the current UID and mode `0600` or `0400`): reads a single-line raw virtual key for `claude-code`.
 - `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked): parses the active `base_url` with a fail-closed TOML v1.0 parser so per-provider gateway attribution and cross-provider origin conflicts are always enforced.
 
-Files with permissions wider than `0600` (such as `0644` for secret files or group/world-writable `config.toml`), symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
+Each provider uses only its own gateway URL: `OMNIROUTE_BASE_URL` (shared by all providers), its provider-specific variable (`OPENAI_BASE_URL` or `config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity), or the explicit `omnirouteBaseUrl` setting. A key is never sent to another provider's URL, and one secret key setting is never sent to two gateway origins.
+
+Secret files with any mode other than `0600` or `0400` (such as `0644` or `0700`), group/world-writable `config.toml`, symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
 
 ## Architecture & Specification
 

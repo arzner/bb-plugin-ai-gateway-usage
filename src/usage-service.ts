@@ -18,6 +18,11 @@ export interface UsageServiceOptions {
   now?: () => number;
   cacheTtlMs?: number;
   refreshMinIntervalMs?: number;
+  /**
+   * Called when resource bindings could not be written to `bb.storage.kv`.
+   * The message never contains credentials or storage error details.
+   */
+  onPersistError?: (message: string) => void;
 }
 
 interface CacheEntry {
@@ -189,6 +194,11 @@ export class UsageService {
   private readonly allocatedIdSet = new Set<string>();
   private salt: string;
   private persistChain: Promise<void> = Promise.resolve();
+  /** Bumped on every binding change that must reach `bb.storage.kv`. */
+  private bindingsVersion = 0;
+  /** Latest `bindingsVersion` known to be written to `bb.storage.kv`. */
+  private persistedVersion = 0;
+  private readonly onPersistError?: (message: string) => void;
   private kvReadFailed = false;
   private disposed = false;
 
@@ -200,6 +210,7 @@ export class UsageService {
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.refreshMinIntervalMs =
       options.refreshMinIntervalMs ?? DEFAULT_REFRESH_MIN_INTERVAL_MS;
+    this.onPersistError = options.onPersistError;
     this.salt = randomBytes(16).toString("hex");
     if (!this.kv) {
       this.syncTargetBindings(this.getConfig().targets);
@@ -297,9 +308,30 @@ export class UsageService {
     return fallback;
   }
 
+  /**
+   * Queue a write of the current bindings. Writes always store the latest
+   * state; a failed write leaves the version unpersisted so the next write,
+   * or `dispose()`, retries it instead of silently losing it.
+   */
   private schedulePersist(): Promise<void> {
     if (!this.kv || this.disposed || this.kvReadFailed) {
       return this.persistChain;
+    }
+    this.bindingsVersion += 1;
+    this.persistChain = this.persistChain.then(async () => {
+      await this.writeLatestBindings();
+    });
+    return this.persistChain;
+  }
+
+  private async writeLatestBindings(): Promise<boolean> {
+    const kv = this.kv;
+    if (!kv || this.kvReadFailed) {
+      return false;
+    }
+    const version = this.bindingsVersion;
+    if (this.persistedVersion >= version) {
+      return true;
     }
     const bindingsObj: Record<string, TargetBindingRecord> = Object.create(null);
     for (const [logicalId, record] of this.targetBindings.entries()) {
@@ -314,16 +346,16 @@ export class UsageService {
       bindings: bindingsObj,
       allocatedIds: [...this.allocatedIds],
     };
-
-    const kv = this.kv;
-    this.persistChain = this.persistChain
-      .then(async () => {
-        await kv.set(KV_BINDINGS_KEY, snapshot);
-      })
-      .catch(() => {
-        // Ignore persistence failures on shutdown/dispose or transient storage errors.
-      });
-    return this.persistChain;
+    try {
+      await kv.set(KV_BINDINGS_KEY, snapshot);
+      this.persistedVersion = Math.max(this.persistedVersion, version);
+      return true;
+    } catch {
+      this.onPersistError?.(
+        "Could not save usage resource bindings to plugin storage; resource IDs may change after the plugin reloads.",
+      );
+      return false;
+    }
   }
 
   /**
@@ -592,5 +624,10 @@ export class UsageService {
     this.inFlight.clear();
     this.cache.clear();
     await this.persistChain;
+    // Retry once if the latest bindings never reached storage, so a single
+    // failed write before shutdown does not change resource IDs on reload.
+    if (this.persistedVersion < this.bindingsVersion) {
+      await this.writeLatestBindings();
+    }
   }
 }

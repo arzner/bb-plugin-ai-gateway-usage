@@ -69,6 +69,7 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
       now: deps.now,
       cacheTtlMs: deps.cacheTtlMs,
       refreshMinIntervalMs: deps.refreshMinIntervalMs,
+      onPersistError: (message) => bb.log.warn(message),
     });
     await service.init();
 

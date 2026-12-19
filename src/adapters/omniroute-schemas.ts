@@ -15,6 +15,9 @@ const omniRoutePeriodUsageSchema = z.object({
   costUsd: z.number().finite().nonnegative().nullable().optional(),
   listPriceUsd: z.number().finite().nonnegative().nullable().optional(),
   requests: z.number().finite().nonnegative().optional(),
+  // Requests whose price is unknown: when positive, costUsd/listPriceUsd only
+  // cover the priced requests and are a lower bound.
+  unpricedRequests: z.number().finite().nonnegative().optional(),
   tokens: omniRouteTokensSchema.optional(),
 });
 
@@ -51,7 +54,8 @@ export const omniRouteLimitEntrySchema = z.object({
 export const omniRouteQuotaEntrySchema = z
   .object({
     usedPercentage: z.number().finite().nonnegative().optional(),
-    remainingPercentage: z.number().finite().optional(),
+    // A remaining share outside 0..100 is a broken reading, not free quota.
+    remainingPercentage: z.number().finite().min(0).max(100).optional(),
     used: z.number().finite().nonnegative().optional(),
     total: z.number().finite().nonnegative().optional(),
     resetAt: z.string().nullable().optional(),

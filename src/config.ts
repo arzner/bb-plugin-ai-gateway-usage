@@ -414,6 +414,38 @@ function resolveExtraTargetBaseUrl(
   };
 }
 
+/**
+ * Decide the single gateway origin each secret key setting may be sent to.
+ * The built-in target's origin, when it is registered with the explicit key,
+ * is authoritative. Otherwise every extra target using the setting must agree
+ * on one origin; on disagreement the setting maps to `null` and all of its
+ * extra targets are rejected, so the outcome never depends on their order.
+ */
+function allowedSecretSlotOrigins(
+  entries: readonly ExtraTargetEntry[],
+  builtInOrigins: ReadonlyMap<SecretKeySettingName, string>,
+  resolveOrigin: (entry: ExtraTargetEntry) => string | null,
+): Map<SecretKeySettingName, string | null> {
+  const extraOrigins = new Map<SecretKeySettingName, Set<string>>();
+  for (const entry of entries) {
+    if (!entry.keySetting || builtInOrigins.has(entry.keySetting)) {
+      continue;
+    }
+    const origin = resolveOrigin(entry);
+    if (origin === null) {
+      continue;
+    }
+    const slotOrigins = extraOrigins.get(entry.keySetting) ?? new Set<string>();
+    slotOrigins.add(origin);
+    extraOrigins.set(entry.keySetting, slotOrigins);
+  }
+  const allowed = new Map<SecretKeySettingName, string | null>(builtInOrigins);
+  for (const [slot, slotOrigins] of extraOrigins) {
+    allowed.set(slot, slotOrigins.size === 1 ? [...slotOrigins][0]! : null);
+  }
+  return allowed;
+}
+
 export function resolveGatewayConfig(
   settings: PluginSettingsSnapshot,
   discoveryOptions?: LocalDiscoveryOptions,
@@ -456,6 +488,7 @@ export function resolveGatewayConfig(
     providerId: string;
     gatewayProviderHint: string;
     label: string;
+    keySetting: SecretKeySettingName;
     explicitKey: string | null;
     discoveredKey: string | null;
     discoveredUrlState: {
@@ -469,6 +502,7 @@ export function resolveGatewayConfig(
       providerId: "codex",
       gatewayProviderHint: "codex",
       label: "Codex (OmniRoute)",
+      keySetting: "omnirouteCodexKey",
       explicitKey: trimNonEmpty(settings.omnirouteCodexKey),
       discoveredKey: discovered.codexKey ?? null,
       discoveredUrlState: discovered.providerUrls.codex,
@@ -478,6 +512,7 @@ export function resolveGatewayConfig(
       providerId: "claude-code",
       gatewayProviderHint: "claude",
       label: "Claude Code (OmniRoute)",
+      keySetting: "omnirouteClaudeKey",
       explicitKey: trimNonEmpty(settings.omnirouteClaudeKey),
       discoveredKey: discovered.claudeKey ?? null,
       discoveredUrlState: discovered.providerUrls.claude,
@@ -487,6 +522,7 @@ export function resolveGatewayConfig(
       providerId: "acp-antigravity",
       gatewayProviderHint: "agy",
       label: "Antigravity (OmniRoute)",
+      keySetting: "omnirouteAntigravityKey",
       explicitKey: trimNonEmpty(settings.omnirouteAntigravityKey),
       discoveredKey: discovered.antigravityKey ?? null,
       discoveredUrlState: discovered.providerUrls.antigravity,
@@ -497,6 +533,10 @@ export function resolveGatewayConfig(
   let anyKeyWithoutBaseUrl = false;
   const skippedMismatchedDiscovered: string[] = [];
   const skippedAmbiguousDiscovered: string[] = [];
+  const skippedNoUrlDiscovered: string[] = [];
+  // Gateway origin each secret key setting is bound to by its built-in target.
+  // A secret key is only ever sent to one gateway origin.
+  const secretSlotOrigins = new Map<SecretKeySettingName, string>();
 
   for (const spec of builtInSpecs) {
     if (spec.explicitKey) {
@@ -524,6 +564,7 @@ export function resolveGatewayConfig(
         baseUrl: resolvedBaseUrl,
         apiKey: spec.explicitKey,
       });
+      secretSlotOrigins.set(spec.keySetting, resolvedBaseUrl);
       continue;
     }
 
@@ -559,6 +600,7 @@ export function resolveGatewayConfig(
 
     if (!providerDiscoveredUrl) {
       anyKeyWithoutBaseUrl = true;
+      skippedNoUrlDiscovered.push(spec.id);
       continue;
     }
 
@@ -576,6 +618,12 @@ export function resolveGatewayConfig(
   if (skippedAmbiguousDiscovered.length > 0) {
     warnings.push(
       `Skipped auto-discovered local OmniRoute key(s) (${skippedAmbiguousDiscovered.join(", ")}) because local gateway URL configuration is conflicting, invalid, or ambiguous across providers. Configure explicit secret key settings and omnirouteBaseUrl.`,
+    );
+  }
+
+  if (skippedNoUrlDiscovered.length > 0) {
+    warnings.push(
+      `Skipped auto-discovered local OmniRoute key(s) (${skippedNoUrlDiscovered.join(", ")}) because no gateway URL was discovered for that provider. A provider never uses another provider's URL: set its own base URL variable, OMNIROUTE_BASE_URL, or omnirouteBaseUrl.`,
     );
   }
 
@@ -601,6 +649,19 @@ export function resolveGatewayConfig(
           `Ignored invalid extraTargetsJson: ${parsed.error.issues[0]?.message ?? "schema mismatch"}.`,
         );
       } else {
+        const slotOrigins = allowedSecretSlotOrigins(
+          parsed.data,
+          secretSlotOrigins,
+          (entry) =>
+            RESERVED_BUILTIN_TARGET_IDS.has(entry.id) || targetMap.has(entry.id)
+              ? null
+              : resolveExtraTargetBaseUrl(
+                  entry,
+                  explicitBaseUrl,
+                  sharedHostUrl,
+                  discovered,
+                ).baseUrl,
+        );
         for (const entry of parsed.data) {
           if (RESERVED_BUILTIN_TARGET_IDS.has(entry.id) || targetMap.has(entry.id)) {
             warnings.push(
@@ -622,6 +683,15 @@ export function resolveGatewayConfig(
             continue;
           }
           const resolvedBaseUrl = baseUrlResolution.baseUrl;
+          if (
+            entry.keySetting &&
+            slotOrigins.get(entry.keySetting) !== resolvedBaseUrl
+          ) {
+            warnings.push(
+              `Skipped target "${entry.id}": secret setting "${entry.keySetting}" would be sent to more than one gateway origin. A secret key is only ever sent to one gateway; use a separate key for another gateway.`,
+            );
+            continue;
+          }
 
           let apiKey: string | null = null;
           if (entry.keySetting) {

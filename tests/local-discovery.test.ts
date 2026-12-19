@@ -422,7 +422,18 @@ base_url = "https://gateway.example.com/v1" # gateway endpoint
     fs.chmodSync(codexToml, 0o644);
 
     const discovered = discoverLocalOmniRoute({ homeDir });
-    expect(discovered.baseUrl).toBe("https://gateway.example.com");
+    // config.toml's base_url belongs to Codex only; it is never shared with
+    // the Claude or Antigravity keys.
+    expect(discovered.baseUrl).toBeUndefined();
+    expect(discovered.providerUrls.codex).toEqual({
+      baseUrl: "https://gateway.example.com",
+      tainted: false,
+    });
+    expect(discovered.providerUrls.claude).toEqual({ baseUrl: undefined, tainted: false });
+    expect(discovered.providerUrls.antigravity).toEqual({
+      baseUrl: undefined,
+      tainted: false,
+    });
     expect(discovered.codexKey).toBe("sk-discovered-codex");
     expect(discovered.claudeKey).toBe("sk-discovered-claude");
     expect(discovered.antigravityKey).toBe("sk-discovered-agy");
@@ -551,16 +562,18 @@ describe("configuration resolution & extraTargetsJson validation", () => {
       { homeDir },
     );
 
-    // Explicit Codex key binds to explicitBaseUrl; auto-discovered Claude/Antigravity keys are skipped
-    expect(resolved.targets).toHaveLength(1);
-    expect(resolved.targets[0]?.id).toBe("omniroute:codex");
-    expect(resolved.targets[0]?.baseUrl).toBe("https://explicit.example.com");
-    expect(resolved.targets[0]?.apiKey).toBe("sk-explicit-codex");
+    // Explicit Codex key binds to explicitBaseUrl. The Claude key has no URL of
+    // its own, so the explicit omnirouteBaseUrl serves it; the Antigravity key's
+    // own discovered URL differs from omnirouteBaseUrl, so it is skipped.
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl, t.apiKey])).toEqual([
+      ["omniroute:codex", "https://explicit.example.com", "sk-explicit-codex"],
+      ["omniroute:claude-code", "https://explicit.example.com", "sk-discovered-claude"],
+    ]);
     expect(
       resolved.warnings.some(
         (w) =>
           w.includes("different origin") &&
-          w.includes("omniroute:claude-code") &&
+          !w.includes("omniroute:claude-code") &&
           w.includes("omniroute:acp-antigravity"),
       ),
     ).toBe(true);
@@ -889,7 +902,8 @@ describe("configuration resolution & extraTargetsJson validation", () => {
       resolved.warnings.some((w) => w.includes("Claude") || w.includes("omniroute:claude-code")),
     ).toBe(true);
 
-    // Even when explicit omnirouteBaseUrl is set, tainted Codex discovered key must NOT be sent
+    // Even when explicit omnirouteBaseUrl is set, tainted Codex discovered key must NOT be sent;
+    // the Claude key has no URL of its own, so only the explicit omnirouteBaseUrl serves it.
     const resolvedWithExplicit = resolveGatewayConfig(
       baseSettings({
         omnirouteBaseUrl: "https://gw-b.example.com",
@@ -900,8 +914,9 @@ describe("configuration resolution & extraTargetsJson validation", () => {
       resolvedWithExplicit.targets.some((t) => t.id === "omniroute:codex"),
     ).toBe(false);
     expect(
-      resolvedWithExplicit.targets.some((t) => t.id === "omniroute:claude-code"),
-    ).toBe(false);
+      resolvedWithExplicit.targets.find((t) => t.id === "omniroute:claude-code")
+        ?.baseUrl,
+    ).toBe("https://gw-b.example.com");
     expect(
       resolvedWithExplicit.targets.some((t) => t.id === "omniroute:acp-antigravity"),
     ).toBe(false);
@@ -1552,5 +1567,157 @@ describe("byte order mark handling", () => {
       ok: true,
       vars: { OMNIROUTE_API_KEY: "sk-x" },
     });
+  });
+});
+
+describe("final review: key-to-gateway binding and key file modes", () => {
+  function settings(
+    overrides: Partial<PluginSettingsSnapshot> = {},
+  ): PluginSettingsSnapshot {
+    return {
+      sourceLabel: "AI Gateway",
+      autoDiscoverLocalOmniRoute: true,
+      omnirouteBaseUrl: "",
+      omnirouteCodexKey: undefined,
+      omnirouteClaudeKey: undefined,
+      omnirouteAntigravityKey: undefined,
+      extraTargetsJson: "[]",
+      ...overrides,
+    };
+  }
+
+  it("never gives the Claude key the Gemini URL when only GOOGLE_GEMINI_BASE_URL is set", () => {
+    const homeDir = makeTempDir("fake-home-claude-gemini-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    const envFile = path.join(bbDir, "omniroute-runtime.env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "GOOGLE_GEMINI_BASE_URL=https://gemini-gw.example.com/v1beta",
+        "GEMINI_API_KEY=sk-agy",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(path.join(bbDir, "omniroute-claude.key"), "sk-claude\n", {
+      mode: 0o600,
+    });
+
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    expect(discovered.providerUrls.claude.baseUrl).toBeUndefined();
+
+    const resolved = resolveGatewayConfig(settings(), { homeDir });
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([
+      ["omniroute:acp-antigravity", "https://gemini-gw.example.com"],
+    ]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("omniroute:claude-code") && w.includes("no gateway URL"),
+      ),
+    ).toBe(true);
+
+    // An explicitly shared OMNIROUTE_BASE_URL does serve the Claude key.
+    fs.writeFileSync(
+      envFile,
+      [
+        "OMNIROUTE_BASE_URL=https://shared-gw.example.com",
+        "GEMINI_API_KEY=sk-agy",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    const shared = resolveGatewayConfig(settings(), { homeDir });
+    expect(
+      shared.targets.find((t) => t.id === "omniroute:claude-code")?.baseUrl,
+    ).toBe("https://shared-gw.example.com");
+  });
+
+  it("never sends one secret key setting to two gateway origins", () => {
+    const homeDir = makeTempDir("fake-home-slot-");
+    const extra = (entries: unknown[]) => JSON.stringify(entries);
+
+    // Built-in Codex binds omnirouteCodexKey to gw-a; an extra target cannot
+    // send the same key to gw-b, but may reuse it on gw-a.
+    const resolved = resolveGatewayConfig(
+      settings({
+        autoDiscoverLocalOmniRoute: false,
+        omnirouteBaseUrl: "https://gw-a.example.com",
+        omnirouteCodexKey: "sk-codex",
+        extraTargetsJson: extra([
+          {
+            id: "claude-other-gw",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude (gw-b)",
+            baseUrl: "https://gw-b.example.com",
+            keySetting: "omnirouteCodexKey",
+          },
+          {
+            id: "codex-same-gw",
+            adapter: "omniroute",
+            providerId: "codex",
+            label: "Codex (gw-a, second view)",
+            baseUrl: "https://gw-a.example.com",
+            keySetting: "omnirouteCodexKey",
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([
+      ["omniroute:codex", "https://gw-a.example.com"],
+      ["codex-same-gw", "https://gw-a.example.com"],
+    ]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("claude-other-gw") && w.includes("more than one gateway"),
+      ),
+    ).toBe(true);
+
+    // Without a built-in binding, extra targets that disagree are all rejected.
+    const conflicting = resolveGatewayConfig(
+      settings({
+        autoDiscoverLocalOmniRoute: false,
+        omnirouteClaudeKey: "sk-claude",
+        extraTargetsJson: extra([
+          {
+            id: "claude-a",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude A",
+            baseUrl: "https://gw-a.example.com",
+            keySetting: "omnirouteClaudeKey",
+          },
+          {
+            id: "claude-b",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude B",
+            baseUrl: "https://gw-b.example.com",
+            keySetting: "omnirouteClaudeKey",
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(conflicting.targets).toEqual([]);
+  });
+
+  it("accepts only 0600 or 0400 key files", () => {
+    const dir = makeTempDir();
+    for (const mode of [0o700, 0o500, 0o200, 0o640]) {
+      const file = path.join(dir, `key-${mode.toString(8)}`);
+      fs.writeFileSync(file, "sk-x\n");
+      fs.chmodSync(file, mode);
+      const read = readRestrictedLocalFile(file, { requireStrictPermissions: true });
+      expect(read.ok ? "ok" : read.reason).toBe("permissive_mode");
+    }
+    for (const mode of [0o600, 0o400]) {
+      const file = path.join(dir, `ok-${mode.toString(8)}`);
+      fs.writeFileSync(file, "sk-x\n");
+      fs.chmodSync(file, mode);
+      expect(readRestrictedLocalFile(file, { requireStrictPermissions: true }).ok).toBe(
+        true,
+      );
+    }
   });
 });
