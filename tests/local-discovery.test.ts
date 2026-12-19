@@ -1980,3 +1980,86 @@ describe("final review round 3: discovered key bindings", () => {
     expect(discovered.warnings.join("\n")).not.toContain("sk-other");
   });
 });
+
+describe("final review round 4: bindings survive explicit keys, unbound Codex providers", () => {
+  function settings(
+    overrides: Partial<PluginSettingsSnapshot> = {},
+  ): PluginSettingsSnapshot {
+    return {
+      sourceLabel: "AI Gateway",
+      autoDiscoverLocalOmniRoute: true,
+      omnirouteBaseUrl: "",
+      omnirouteCodexKey: undefined,
+      omnirouteClaudeKey: undefined,
+      omnirouteAntigravityKey: undefined,
+      extraTargetsJson: "[]",
+      ...overrides,
+    };
+  }
+
+  it("keeps the local Claude key bound to its gateway when an explicit key serves another one", () => {
+    const homeDir = makeTempDir("fake-home-explicit-replaces-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      "ANTHROPIC_BASE_URL=https://gw-a.example.com\n",
+      { mode: 0o600 },
+    );
+    const claudeKey = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKey, "sk-claude-local\n", { mode: 0o600 });
+
+    const resolved = resolveGatewayConfig(
+      settings({
+        omnirouteBaseUrl: "https://gw-b.example.com",
+        omnirouteClaudeKey: "sk-claude-explicit",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "claude-old-key",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude (old key)",
+            keyFile: claudeKey,
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    // The explicit key keeps working on gw-b; the local key stays bound to gw-a,
+    // so the extra target that would send it to gw-b is rejected.
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl, t.apiKey])).toEqual([
+      ["omniroute:claude-code", "https://gw-b.example.com", "sk-claude-explicit"],
+    ]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("claude-old-key") && w.includes("more than one gateway"),
+      ),
+    ).toBe(true);
+  });
+
+  it("blocks the Codex key when the active provider has a URL but no env_key, even if OPENAI_BASE_URL matches", () => {
+    const homeDir = makeTempDir("fake-home-no-env-key-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      ["OPENAI_BASE_URL=https://own-auth.example.com/v1", "OMNIROUTE_API_KEY=sk-codex"].join(
+        "\n",
+      ),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(codexDir, "config.toml"),
+      [
+        'model_provider = "own"',
+        "[model_providers.own]",
+        'base_url = "https://own-auth.example.com/v1"',
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    expect(discoverLocalOmniRoute({ homeDir }).providerUrls.codex.tainted).toBe(true);
+    expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
+  });
+});

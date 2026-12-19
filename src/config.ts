@@ -569,6 +569,20 @@ export function resolveGatewayConfig(
     );
   };
 
+  // Record what local discovery knows about every discovered key before any
+  // built-in target is chosen, so a discovered key keeps its gateway binding
+  // even when an explicit key setting replaces it in the built-in target.
+  for (const spec of builtInSpecs) {
+    if (!spec.discoveredKey) {
+      continue;
+    }
+    if (spec.discoveredUrlState.tainted) {
+      recordKnownOrigin(spec.discoveredKey, null);
+    } else if (spec.discoveredUrlState.baseUrl) {
+      recordKnownOrigin(spec.discoveredKey, spec.discoveredUrlState.baseUrl);
+    }
+  }
+
   for (const spec of builtInSpecs) {
     if (spec.explicitKey) {
       let resolvedBaseUrl: string | null = explicitBaseUrl;
@@ -604,7 +618,6 @@ export function resolveGatewayConfig(
 
     if (spec.discoveredUrlState.tainted) {
       skippedAmbiguousDiscovered.push(spec.id);
-      recordKnownOrigin(spec.discoveredKey, null);
       continue;
     }
 
@@ -615,7 +628,6 @@ export function resolveGatewayConfig(
         providerDiscoveredUrl !== explicitBaseUrl
       ) {
         skippedMismatchedDiscovered.push(spec.id);
-        recordKnownOrigin(spec.discoveredKey, providerDiscoveredUrl);
         continue;
       }
       targetMap.set(spec.id, {

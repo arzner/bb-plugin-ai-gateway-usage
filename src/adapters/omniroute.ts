@@ -1330,7 +1330,15 @@ function mapKeyLimits(
 
   const eligible = limits.filter((entry) => {
     const windowKey = entry.window.trim().toLowerCase();
-    return windowKey !== "minute" && LIMIT_WINDOW_LABELS.has(windowKey);
+    // A zero limit with nothing used and no explicit `exceeded` has no defined
+    // percentage: drop it before labels are derived from the visible windows.
+    const undefinedReading =
+      entry.limit <= 0 && !entry.exceeded && entry.used <= 0;
+    return (
+      windowKey !== "minute" &&
+      LIMIT_WINDOW_LABELS.has(windowKey) &&
+      !undefinedReading
+    );
   });
 
   const windowCounts = new Map<string, number>();
@@ -1371,11 +1379,6 @@ function mapKeyLimits(
       id = `limit:${slugify(entry.id)}`;
     } else {
       id = `limit:${windowKey}:${metricKey}`;
-    }
-    // A zero limit with nothing used and no explicit `exceeded` has no defined
-    // percentage: skip it rather than showing a made-up 0%.
-    if (entry.limit <= 0 && !entry.exceeded && entry.used <= 0) {
-      continue;
     }
     if (seenIds.has(id)) {
       const extraPart =

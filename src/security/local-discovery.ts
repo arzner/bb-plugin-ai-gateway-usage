@@ -1080,28 +1080,23 @@ export function discoverLocalOmniRoute(
   const codexTomlBound =
     codexToml.baseUrl !== undefined && codexToml.envKey === CODEX_KEY_ENV_VAR;
   const codexTomlUnbound = codexToml.baseUrl !== undefined && !codexTomlBound;
-  // The active Codex provider explicitly sends a different key: OMNIROUTE_API_KEY
-  // is not Codex's key here, so no URL (not even a matching OPENAI_BASE_URL) may
-  // receive it. Decided before any URL is chosen.
-  const codexEnvKeyMismatch =
-    codexToml.envKey !== undefined && codexToml.envKey !== CODEX_KEY_ENV_VAR;
+  // The active Codex provider talks to a URL that is not bound to
+  // OMNIROUTE_API_KEY (it declares a different env_key, or none and uses its own
+  // auth): OMNIROUTE_API_KEY is not Codex's key here, so no URL may receive it,
+  // not even a matching OPENAI_BASE_URL. Matching addresses do not prove
+  // matching credentials. Decided before any URL is chosen.
+  const codexKeyUnbound =
+    codexTomlUnbound ||
+    (codexToml.envKey !== undefined && codexToml.envKey !== CODEX_KEY_ENV_VAR);
   const directCodexBase = resolveCandidateUrls([
     envVars.OMNIROUTE_BASE_URL,
     envVars.OPENAI_BASE_URL,
     codexTomlBound ? codexToml.baseUrl : undefined,
   ]);
-  // An unbound config.toml URL is never a source, but if it differs from the
-  // URL found for the key elsewhere the host setup is contradictory: fail closed.
-  const unboundTomlConflict =
-    codexTomlUnbound &&
-    directCodexBase.baseUrl !== undefined &&
-    directCodexBase.baseUrl !== codexToml.baseUrl;
   const directCodex: CandidateUrlResolution = {
     baseUrl:
-      codexConfigInvalid || codexToml.invalid || unboundTomlConflict
-        ? undefined
-        : directCodexBase.baseUrl,
-    conflict: directCodexBase.conflict || unboundTomlConflict,
+      codexConfigInvalid || codexToml.invalid ? undefined : directCodexBase.baseUrl,
+    conflict: directCodexBase.conflict,
     invalid: directCodexBase.invalid || codexConfigInvalid || codexToml.invalid,
   };
 
@@ -1131,7 +1126,7 @@ export function discoverLocalOmniRoute(
     baseUrl: sharedHostUrl,
     hostUrlsAmbiguous,
     providerUrls: {
-      codex: codexEnvKeyMismatch
+      codex: codexKeyUnbound
         ? { baseUrl: undefined, tainted: true, reason: "conflict" }
         : finalizeProviderUrlState(directCodex, codexBlocked),
       claude: finalizeProviderUrlState(directClaude),

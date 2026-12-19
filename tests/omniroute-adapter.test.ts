@@ -1834,3 +1834,27 @@ describe("OmniRouteUsageAdapter undefined readings (round 3)", () => {
     }
   });
 });
+
+describe("OmniRouteUsageAdapter budget labels (round 4)", () => {
+  it("does not let a skipped 0/0 budget change the labels of visible windows", async () => {
+    const collect = async (limits: unknown[]) => {
+      const adapter = new OmniRouteUsageAdapter({
+        fetchImpl: async () => jsonResponse({ apiKey: { id: "key-agy" }, limits }),
+      });
+      return adapter.collect(
+        makeTarget({ providerId: "acp-antigravity", gatewayProviderHint: "agy" }),
+        { refresh: true, signal: new AbortController().signal, nowMs: NOW_MS },
+      );
+    };
+    const usd = { metric: "usd", window: "daily", limit: 10, used: 1, resetAt: FUTURE_5H };
+    const zero = { metric: "requests", window: "daily", limit: 0, used: 0, resetAt: FUTURE_5H };
+
+    const alone = await collect([usd]);
+    const withZero = await collect([usd, zero]);
+    expect(alone.usage.status).toBe("ok");
+    expect(withZero.usage.status).toBe("ok");
+    if (alone.usage.status === "ok" && withZero.usage.status === "ok") {
+      expect(withZero.usage.windows).toEqual(alone.usage.windows);
+    }
+  });
+});
