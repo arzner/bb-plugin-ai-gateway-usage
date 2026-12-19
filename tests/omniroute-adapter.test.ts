@@ -1773,3 +1773,64 @@ describe("OmniRouteUsageAdapter overflow and spend lower bound", () => {
     }
   });
 });
+
+describe("OmniRouteUsageAdapter undefined readings (round 3)", () => {
+  const agyTarget = makeTarget({
+    id: "omniroute:antigravity",
+    providerId: "acp-antigravity",
+    gatewayProviderHint: "agy",
+    label: "Antigravity (OmniRoute)",
+  });
+
+  async function collectStatus(body: unknown) {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async () => jsonResponse(body),
+    });
+    return adapter.collect(agyTarget, {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+  }
+
+  it("skips a 0/0 budget instead of showing 0%, but keeps an explicit exceeded flag", async () => {
+    const zero = await collectStatus({
+      apiKey: { id: "key-agy" },
+      limits: [{ metric: "requests", window: "daily", limit: 0, used: 0, resetAt: FUTURE_5H }],
+    });
+    expect(zero.usage.status).toBe("error");
+
+    const exceeded = await collectStatus({
+      apiKey: { id: "key-agy" },
+      limits: [
+        { metric: "requests", window: "daily", limit: 0, used: 0, exceeded: true, resetAt: FUTURE_5H },
+      ],
+    });
+    expect(exceeded.usage.status).toBe("ok");
+    if (exceeded.usage.status === "ok") {
+      expect(exceeded.usage.windows.map((w) => w.usedPercent)).toEqual([100]);
+    }
+  });
+
+  it("truncates an incomplete spend without an epsilon and rejects out-of-range sums", async () => {
+    const limits = [
+      { metric: "requests", window: "daily", limit: 10, used: 1, resetAt: FUTURE_5H },
+    ];
+    const truncated = await collectStatus({
+      apiKey: { id: "key-agy" },
+      usage: { weekly: { listPriceUsd: 1.229999995, unpricedRequests: 1 } },
+      limits,
+    });
+    expect(truncated.usage.planLabel).toBe("7d ≥$1.22");
+
+    for (const incomplete of [true, false]) {
+      const huge = await collectStatus({
+        apiKey: { id: "key-agy" },
+        usage: { weekly: { listPriceUsd: 1e308, unpricedRequests: incomplete ? 1 : 0 } },
+        limits,
+      });
+      expect(huge.usage.status).toBe("error");
+      expect(huge.usage.planLabel ?? "").not.toContain("Infinity");
+    }
+  });
+});

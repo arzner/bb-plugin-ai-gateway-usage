@@ -275,7 +275,7 @@ function readExtraTargetKeyFile(
   // assignments (`NAME=value`) or quoting needs an explicit keyEnvVar, so a
   // different service's variable is never sent as the gateway key.
   const token = parseRawKeyFile(read.content);
-  if (!token || /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/u.test(token) || /^["']/u.test(token)) {
+  if (!token) {
     return {
       apiKey: null,
       warning: `Skipped target "${entry.id}": keyFile must contain exactly one bare key; set keyEnvVar for files with NAME=value lines`,
@@ -418,14 +418,18 @@ function resolveExtraTargetBaseUrl(
 /**
  * Enforce that every API key is sent to exactly one gateway origin, whatever
  * its source (secret setting, auto-discovery, or keyFile). Built-in targets
- * are authoritative: an extra target may reuse a built-in target's key only on
- * the same origin. Keys used by several targets on different origins without
- * such an authority are rejected for all of them, so the outcome never depends
- * on the order of targets. Warnings name targets, never keys.
+ * and `knownKeyOrigins` are authoritative: an extra target may reuse such a
+ * key only on the same origin. `knownKeyOrigins` holds bindings learned from
+ * local discovery even when the built-in target was skipped; `null` marks a
+ * key whose binding is ambiguous, so no target may use it. Keys used by
+ * several targets on different origins without an authority are rejected for
+ * all of them, so the outcome never depends on the order of targets. Warnings
+ * name targets, never keys.
  */
 function enforceSingleOriginPerKey(
   builtIns: readonly GatewayKeyTarget[],
   extras: readonly GatewayKeyTarget[],
+  knownKeyOrigins: ReadonlyMap<string, string | null>,
   warnings: string[],
 ): GatewayKeyTarget[] {
   const builtInOrigins = new Map<string, Set<string>>();
@@ -442,9 +446,16 @@ function enforceSingleOriginPerKey(
   }
 
   const allowedOrigin = (apiKey: string): string | null => {
-    const fromBuiltIns = builtInOrigins.get(apiKey);
-    if (fromBuiltIns) {
-      return fromBuiltIns.size === 1 ? [...fromBuiltIns][0]! : null;
+    const known = knownKeyOrigins.get(apiKey);
+    if (known === null) {
+      return null;
+    }
+    const authoritative = new Set(builtInOrigins.get(apiKey));
+    if (known !== undefined) {
+      authoritative.add(known);
+    }
+    if (authoritative.size > 0) {
+      return authoritative.size === 1 ? [...authoritative][0]! : null;
     }
     const fromExtras = extraOrigins.get(apiKey);
     return fromExtras && fromExtras.size === 1 ? [...fromExtras][0]! : null;
@@ -547,6 +558,16 @@ export function resolveGatewayConfig(
   const skippedMismatchedDiscovered: string[] = [];
   const skippedAmbiguousDiscovered: string[] = [];
   const skippedNoUrlDiscovered: string[] = [];
+  // Gateway origin a discovered key is known to belong to, even when its
+  // built-in target is skipped; null when that binding is ambiguous.
+  const knownKeyOrigins = new Map<string, string | null>();
+  const recordKnownOrigin = (apiKey: string, origin: string | null) => {
+    const existing = knownKeyOrigins.get(apiKey);
+    knownKeyOrigins.set(
+      apiKey,
+      existing === undefined || existing === origin ? origin : null,
+    );
+  };
 
   for (const spec of builtInSpecs) {
     if (spec.explicitKey) {
@@ -583,6 +604,7 @@ export function resolveGatewayConfig(
 
     if (spec.discoveredUrlState.tainted) {
       skippedAmbiguousDiscovered.push(spec.id);
+      recordKnownOrigin(spec.discoveredKey, null);
       continue;
     }
 
@@ -593,6 +615,7 @@ export function resolveGatewayConfig(
         providerDiscoveredUrl !== explicitBaseUrl
       ) {
         skippedMismatchedDiscovered.push(spec.id);
+        recordKnownOrigin(spec.discoveredKey, providerDiscoveredUrl);
         continue;
       }
       targetMap.set(spec.id, {
@@ -724,6 +747,7 @@ export function resolveGatewayConfig(
   const targets = enforceSingleOriginPerKey(
     Array.from(targetMap.values()),
     extraTargets,
+    knownKeyOrigins,
     warnings,
   );
 

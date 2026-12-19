@@ -722,7 +722,14 @@ export function parseRawKeyFile(content: string): string | undefined {
   }
 
   const candidate = lines[0]!;
-  if (/\s/.test(candidate)) {
+  // A raw key file holds exactly one bare key. An assignment (`NAME=value`) or
+  // a quoted value means a different file format; never send the whole line,
+  // which may carry another service's secret, as a Bearer token.
+  if (
+    /\s/.test(candidate) ||
+    /^[A-Za-z_][A-Za-z0-9_]*=/u.test(candidate) ||
+    /^["']/u.test(candidate)
+  ) {
     return undefined;
   }
 
@@ -1007,6 +1014,11 @@ export function discoverLocalOmniRoute(
   });
   if (claudeKeyFile.ok) {
     claudeKey = parseRawKeyFile(claudeKeyFile.content);
+    if (claudeKey === undefined) {
+      warnings.push(
+        "Ignored ~/.config/bb/omniroute-claude.key: it must contain exactly one bare key (no NAME=value lines or quotes).",
+      );
+    }
   } else if (claudeKeyFile.reason !== "missing") {
     warnings.push(claudeKeyFile.message);
   }
@@ -1068,6 +1080,11 @@ export function discoverLocalOmniRoute(
   const codexTomlBound =
     codexToml.baseUrl !== undefined && codexToml.envKey === CODEX_KEY_ENV_VAR;
   const codexTomlUnbound = codexToml.baseUrl !== undefined && !codexTomlBound;
+  // The active Codex provider explicitly sends a different key: OMNIROUTE_API_KEY
+  // is not Codex's key here, so no URL (not even a matching OPENAI_BASE_URL) may
+  // receive it. Decided before any URL is chosen.
+  const codexEnvKeyMismatch =
+    codexToml.envKey !== undefined && codexToml.envKey !== CODEX_KEY_ENV_VAR;
   const directCodexBase = resolveCandidateUrls([
     envVars.OMNIROUTE_BASE_URL,
     envVars.OPENAI_BASE_URL,
@@ -1114,7 +1131,9 @@ export function discoverLocalOmniRoute(
     baseUrl: sharedHostUrl,
     hostUrlsAmbiguous,
     providerUrls: {
-      codex: finalizeProviderUrlState(directCodex, codexBlocked),
+      codex: codexEnvKeyMismatch
+        ? { baseUrl: undefined, tainted: true, reason: "conflict" }
+        : finalizeProviderUrlState(directCodex, codexBlocked),
       claude: finalizeProviderUrlState(directClaude),
       antigravity: finalizeProviderUrlState(directAntigravity),
     },

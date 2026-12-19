@@ -1882,3 +1882,101 @@ describe("final review round 2: Codex profiles, key files, one origin per key", 
     ).toBe(true);
   });
 });
+
+describe("final review round 3: discovered key bindings", () => {
+  function settings(
+    overrides: Partial<PluginSettingsSnapshot> = {},
+  ): PluginSettingsSnapshot {
+    return {
+      sourceLabel: "AI Gateway",
+      autoDiscoverLocalOmniRoute: true,
+      omnirouteBaseUrl: "",
+      omnirouteCodexKey: undefined,
+      omnirouteClaudeKey: undefined,
+      omnirouteAntigravityKey: undefined,
+      extraTargetsJson: "[]",
+      ...overrides,
+    };
+  }
+
+  it("never gives the Codex key a URL when the active provider uses another env_key, even if the URLs match", () => {
+    const homeDir = makeTempDir("fake-home-envkey-same-url-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      ["OPENAI_BASE_URL=https://other-gw.example.com/v1", "OMNIROUTE_API_KEY=sk-codex"].join(
+        "\n",
+      ),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(codexDir, "config.toml"),
+      [
+        'model_provider = "other"',
+        "[model_providers.other]",
+        'base_url = "https://other-gw.example.com/v1"',
+        'env_key = "OTHER_GATEWAY_KEY"',
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    expect(discovered.providerUrls.codex.tainted).toBe(true);
+    expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
+  });
+
+  it("keeps a discovered key bound to its gateway even when its built-in target is skipped", () => {
+    const homeDir = makeTempDir("fake-home-known-binding-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      "ANTHROPIC_BASE_URL=https://gw-a.example.com\n",
+      { mode: 0o600 },
+    );
+    const claudeKey = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKey, "sk-claude\n", { mode: 0o600 });
+
+    const resolved = resolveGatewayConfig(
+      settings({
+        omnirouteBaseUrl: "https://gw-b.example.com",
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "claude-via-file",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude (file)",
+            keyFile: claudeKey,
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    // Built-in Claude is skipped (gw-a != gw-b); the extra target would send the
+    // same key to gw-b and is rejected as well.
+    expect(resolved.targets).toEqual([]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("claude-via-file") && w.includes("more than one gateway"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects NAME=value lines in the built-in Claude key file", () => {
+    const homeDir = makeTempDir("fake-home-claude-assignment-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-claude.key"),
+      "OTHER_SERVICE_TOKEN=sk-other\n",
+      { mode: 0o600 },
+    );
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    expect(discovered.claudeKey).toBeUndefined();
+    expect(discovered.warnings.some((w) => w.includes("omniroute-claude.key"))).toBe(true);
+    expect(discovered.warnings.join("\n")).not.toContain("sk-other");
+  });
+});

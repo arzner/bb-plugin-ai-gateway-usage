@@ -211,17 +211,29 @@ function extractWeeklySpend(status: OmniRouteStatusResponse): WeeklySpend | null
   return null;
 }
 
+/** Largest USD amount that still converts to a safe integer number of cents. */
+const MAX_USD = Math.floor(Number.MAX_SAFE_INTEGER / 100);
+
 /**
  * Format the 7-day spend in dollars. An incomplete spend is a lower bound, so
- * it is rounded down to whole cents (`$1.236` -> `≥$1.23`); the small epsilon
- * absorbs binary floating-point error such as `0.29 * 100 = 28.999…`.
+ * it is truncated to whole cents (`$1.236` -> `≥$1.23`). Truncation works on
+ * the shortest decimal form of the number (the value the gateway sent), so
+ * `0.29` stays `$0.29` and `1.229999995` becomes `$1.22`, without an epsilon.
+ * Amounts outside the supported range are a broken reading.
  */
 export function formatWeeklySpend(spend: WeeklySpend): string {
+  if (!(spend.usd >= 0 && spend.usd <= MAX_USD)) {
+    throw new InvalidReadingError("7-day spend is out of range");
+  }
   if (!spend.incomplete) {
     return `$${spend.usd.toFixed(2)}`;
   }
-  const cents = Math.floor(spend.usd * 100 + 1e-6);
-  return `≥$${(cents / 100).toFixed(2)}`;
+  // Below one cent the decimal form may use exponent notation (`1e-7`).
+  if (spend.usd < 0.01) {
+    return "≥$0.00";
+  }
+  const [whole = "0", fraction = ""] = String(spend.usd).split(".");
+  return `≥$${whole}.${fraction.padEnd(2, "0").slice(0, 2)}`;
 }
 
 /**
@@ -1360,6 +1372,11 @@ function mapKeyLimits(
     } else {
       id = `limit:${windowKey}:${metricKey}`;
     }
+    // A zero limit with nothing used and no explicit `exceeded` has no defined
+    // percentage: skip it rather than showing a made-up 0%.
+    if (entry.limit <= 0 && !entry.exceeded && entry.used <= 0) {
+      continue;
+    }
     if (seenIds.has(id)) {
       const extraPart =
         entry.tokenMetric ??
@@ -1373,7 +1390,9 @@ function mapKeyLimits(
     let usedPercent: number;
     let cost: UsageWindow["cost"] = null;
     if (entry.limit <= 0) {
-      usedPercent = entry.exceeded || entry.used > 0 ? 100 : 0;
+      // Only reached when `exceeded` is set or something was used: a zero
+      // limit is then fully consumed.
+      usedPercent = 100;
     } else {
       usedPercent = roundPercent((entry.used / entry.limit) * 100);
       if (metricKey === "usd") {
