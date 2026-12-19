@@ -96,11 +96,27 @@ function canonicalizeProvider(raw: string | undefined): CanonicalProvider {
   return "other";
 }
 
+/**
+ * Thrown while mapping a gateway payload whose numbers cannot form a valid
+ * reading (for example a percentage that overflows to Infinity). `collect()`
+ * turns it into an error result: a broken reading is never shown as 0%.
+ */
+class InvalidReadingError extends Error {}
+
 function roundPercent(value: number): number {
-  if (!Number.isFinite(value) || value < 0) {
-    return 0;
+  const rounded = Math.round(value * 100) / 100;
+  if (!Number.isFinite(rounded) || rounded < 0) {
+    throw new InvalidReadingError("percentage is not a finite non-negative number");
   }
-  return Math.round(value * 100) / 100;
+  return rounded;
+}
+
+function toUsdCents(usd: number): number {
+  const cents = Math.round(usd * 100);
+  if (!Number.isSafeInteger(cents)) {
+    throw new InvalidReadingError("USD amount is out of range");
+  }
+  return cents;
 }
 
 export function normalizeResetsAt(
@@ -196,6 +212,19 @@ function extractWeeklySpend(status: OmniRouteStatusResponse): WeeklySpend | null
 }
 
 /**
+ * Format the 7-day spend in dollars. An incomplete spend is a lower bound, so
+ * it is rounded down to whole cents (`$1.236` -> `≥$1.23`); the small epsilon
+ * absorbs binary floating-point error such as `0.29 * 100 = 28.999…`.
+ */
+export function formatWeeklySpend(spend: WeeklySpend): string {
+  if (!spend.incomplete) {
+    return `$${spend.usd.toFixed(2)}`;
+  }
+  const cents = Math.floor(spend.usd * 100 + 1e-6);
+  return `≥$${(cents / 100).toFixed(2)}`;
+}
+
+/**
  * Combine the plan name with the 7-day spend. An incomplete spend (some
  * requests unpriced) is shown as a lower bound, e.g. `7d ≥$1.42`.
  */
@@ -206,7 +235,7 @@ export function formatPlanLabel(
   const plan = formatPlanName(rawPlan);
   const spend =
     weeklySpend !== null
-      ? `7d ${weeklySpend.incomplete ? "≥" : ""}$${weeklySpend.usd.toFixed(2)}`
+      ? `7d ${formatWeeklySpend(weeklySpend)}`
       : null;
   if (plan && spend) {
     return `${plan} · ${spend}`;
@@ -1348,8 +1377,8 @@ function mapKeyLimits(
     } else {
       usedPercent = roundPercent((entry.used / entry.limit) * 100);
       if (metricKey === "usd") {
-        const limitUsdCents = Math.round(entry.limit * 100);
-        const usedUsdCents = Math.round(entry.used * 100);
+        const limitUsdCents = toUsdCents(entry.limit);
+        const usedUsdCents = toUsdCents(entry.used);
         if (limitUsdCents > 0) {
           cost = {
             usedUsdCents: Math.max(0, usedUsdCents),
@@ -1703,6 +1732,22 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     target: GatewayKeyTarget,
     options: GatewayCollectOptions,
   ): Promise<GatewayUsageResult> {
+    try {
+      return await this.collectReading(target, options);
+    } catch (error) {
+      if (error instanceof InvalidReadingError) {
+        return errorResult(
+          "OmniRoute returned usage numbers that do not form a valid reading.",
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async collectReading(
+    target: GatewayKeyTarget,
+    options: GatewayCollectOptions,
+  ): Promise<GatewayUsageResult> {
     const getNowMs = () => options.now?.() ?? options.nowMs ?? Date.now();
     const statusUrl = `${target.baseUrl}/v1/me/status`;
 
@@ -1852,7 +1897,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
       }
       const spendNote =
         weeklySpend !== null
-          ? ` Active 7d spend: ${weeklySpend.incomplete ? "at least " : ""}$${weeklySpend.usd.toFixed(2)}.`
+          ? ` Active 7d spend: ${formatWeeklySpend(weeklySpend)}.`
           : "";
       if (status.accountQuotas === undefined) {
         return errorResult(

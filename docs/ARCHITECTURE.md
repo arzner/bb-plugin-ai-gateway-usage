@@ -249,7 +249,9 @@ When `autoDiscoverLocalOmniRoute` is enabled on the BB server host:
    - `~/.config/bb/omniroute-runtime.env` -> `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), `GOOGLE_GEMINI_BASE_URL` (gateway origin).
    - `~/.config/bb/omniroute-claude.key` -> raw virtual key (`claude-code`).
 2. Explicit secret settings in `bb.settings` always override auto-discovered keys.
-3. A secret key setting is only ever sent to one gateway origin. When its built-in target is registered, extra targets that use the same `keySetting` must resolve to the same origin; otherwise all extra targets of that setting must agree on one origin, or they are all rejected.
+3. A key is only ever sent to one gateway origin, whatever its source (secret setting, auto-discovery, or `keyFile`). Built-in targets are authoritative: an extra target may reuse a built-in target's key only on the same origin. Without a built-in target, all targets using the key must agree on one origin, or they are all rejected.
+4. `~/.codex/config.toml` resolves the active provider through `profile` -> `[profiles.<name>].model_provider`, falling back to top-level `model_provider`. Its `base_url` serves the discovered Codex key only when the provider table declares `env_key = "OMNIROUTE_API_KEY"`.
+5. An extra target's `keyFile` without `keyEnvVar` must contain exactly one bare key; files with `NAME=value` lines require `keyEnvVar`.
 
 ---
 

@@ -732,8 +732,16 @@ export function parseRawKeyFile(content: string): string | undefined {
 export interface ParsedCodexBaseUrl {
   baseUrl?: string;
   invalid: boolean;
-  /** True when top-level `model_provider` was explicitly declared in `config.toml`. */
+  /**
+   * True when `config.toml` explicitly selects a model provider, either with
+   * top-level `model_provider` or through the active `profile`.
+   */
   hasExplicitModelProvider: boolean;
+  /**
+   * `env_key` of the active `[model_providers.<name>]` table: the environment
+   * variable whose key Codex sends to `baseUrl`. Undefined when not declared.
+   */
+  envKey?: string;
 }
 
 function resolveTomlUrlCandidates(
@@ -749,13 +757,17 @@ function resolveTomlUrlCandidates(
 /**
  * Extract the active `base_url` from a Codex `config.toml` file using a
  * fail-closed TOML v1.0 parser:
- * - Any TOML syntax error or non-string active `model_provider` / `base_url` /
- *   `openai_base_url` returns `{ baseUrl: undefined, invalid: true }`.
- * - When top-level `model_provider` is declared, inspect ONLY the exact key
- *   `[model_providers.<model_provider>]` (never `.trim()` the provider key and
- *   never fall back to top-level `base_url` or inactive tables). When
- *   `model_provider === "openai"`, also honor top-level `openai_base_url`.
- * - When `model_provider` is not declared, inspect top-level `base_url` and
+ * - Any TOML syntax error or non-string active `profile` / `model_provider` /
+ *   `base_url` / `openai_base_url` / `env_key` returns `invalid: true`.
+ * - The active provider is `[profiles.<profile>].model_provider` when a
+ *   top-level `profile` is set and its table declares one, otherwise the
+ *   top-level `model_provider`. A `profile` without a matching table is invalid.
+ * - When a provider is selected, inspect ONLY the exact key
+ *   `[model_providers.<provider>]` (never `.trim()` the provider key and never
+ *   fall back to top-level `base_url` or inactive tables). When the provider
+ *   is `"openai"`, also honor top-level `openai_base_url`. The table's
+ *   `env_key` is returned so callers can confirm which key the URL serves.
+ * - When no provider is selected, inspect top-level `base_url` and
  *   top-level `openai_base_url` (failing closed if they conflict or are invalid).
  */
 export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBaseUrl {
@@ -765,7 +777,29 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
   }
 
   const root = parsed.value;
-  const hasModelProvider = Object.hasOwn(root, "model_provider");
+  let rawProvider: unknown;
+  let hasModelProvider = Object.hasOwn(root, "model_provider");
+  if (hasModelProvider) {
+    rawProvider = root.model_provider;
+  }
+
+  if (Object.hasOwn(root, "profile")) {
+    const profileName = root.profile;
+    const profiles = Object.hasOwn(root, "profiles") ? root.profiles : undefined;
+    if (
+      typeof profileName !== "string" ||
+      !isTomlTable(profiles) ||
+      !Object.hasOwn(profiles, profileName) ||
+      !isTomlTable(profiles[profileName])
+    ) {
+      return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+    }
+    const profile = profiles[profileName];
+    if (Object.hasOwn(profile, "model_provider")) {
+      hasModelProvider = true;
+      rawProvider = profile.model_provider;
+    }
+  }
 
   let rawTopLevelOpenAiBaseUrl: string | undefined;
   if (Object.hasOwn(root, "openai_base_url")) {
@@ -780,12 +814,12 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
   }
 
   if (hasModelProvider) {
-    const rawProvider = root.model_provider;
     if (typeof rawProvider !== "string" || rawProvider.trim().length === 0) {
       return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
     }
 
     let rawProviderBaseUrl: string | undefined;
+    let envKey: string | undefined;
     if (Object.hasOwn(root, "model_providers")) {
       const providersTable = root.model_providers;
       if (!isTomlTable(providersTable)) {
@@ -803,6 +837,12 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
           }
           rawProviderBaseUrl = activeTable.base_url;
         }
+        if (Object.hasOwn(activeTable, "env_key")) {
+          if (typeof activeTable.env_key !== "string") {
+            return { baseUrl: undefined, invalid: true, hasExplicitModelProvider: true };
+          }
+          envKey = activeTable.env_key;
+        }
       }
     }
 
@@ -815,6 +855,7 @@ export function parseCodexConfigBaseUrlDetailed(content: string): ParsedCodexBas
       baseUrl: resolved.baseUrl,
       invalid: resolved.invalid,
       hasExplicitModelProvider: true,
+      ...(envKey !== undefined ? { envKey } : {}),
     };
   }
 
@@ -907,12 +948,17 @@ function finalizeProviderUrlState(
   return { baseUrl: undefined, tainted: false };
 }
 
+/** Environment variable that holds the discovered Codex OmniRoute key. */
+const CODEX_KEY_ENV_VAR = "OMNIROUTE_API_KEY";
+
 /**
  * Discover local OmniRoute virtual keys and per-provider gateway origins from standard BB host files:
  * - `~/.config/bb/omniroute-runtime.env` (0600 strict)
  * - `~/.config/bb/omniroute-claude.key` (0600 strict)
- * - `~/.codex/config.toml` (non-secret active `base_url`, symlink, UID, and non-group/world-writable checked)
+ * - `~/.codex/config.toml` (non-secret active `base_url`, used for the Codex key only when the
+ *   active provider's `env_key` is `OMNIROUTE_API_KEY`; symlink, UID, and non-group/world-writable checked)
  */
+
 export function discoverLocalOmniRoute(
   options: LocalDiscoveryOptions = {},
 ): DiscoveredOmniRouteConfig {
@@ -1016,15 +1062,29 @@ export function discoverLocalOmniRoute(
     envVars.OMNIROUTE_BASE_URL,
     envVars.ANTHROPIC_BASE_URL,
   ]);
+  // A config.toml URL serves the discovered Codex key only when the active
+  // provider declares that Codex sends exactly this key (`env_key`). Otherwise
+  // the URL belongs to another key or gateway and must not receive it.
+  const codexTomlBound =
+    codexToml.baseUrl !== undefined && codexToml.envKey === CODEX_KEY_ENV_VAR;
+  const codexTomlUnbound = codexToml.baseUrl !== undefined && !codexTomlBound;
   const directCodexBase = resolveCandidateUrls([
     envVars.OMNIROUTE_BASE_URL,
     envVars.OPENAI_BASE_URL,
-    codexToml.baseUrl,
+    codexTomlBound ? codexToml.baseUrl : undefined,
   ]);
+  // An unbound config.toml URL is never a source, but if it differs from the
+  // URL found for the key elsewhere the host setup is contradictory: fail closed.
+  const unboundTomlConflict =
+    codexTomlUnbound &&
+    directCodexBase.baseUrl !== undefined &&
+    directCodexBase.baseUrl !== codexToml.baseUrl;
   const directCodex: CandidateUrlResolution = {
     baseUrl:
-      codexConfigInvalid || codexToml.invalid ? undefined : directCodexBase.baseUrl,
-    conflict: directCodexBase.conflict,
+      codexConfigInvalid || codexToml.invalid || unboundTomlConflict
+        ? undefined
+        : directCodexBase.baseUrl,
+    conflict: directCodexBase.conflict || unboundTomlConflict,
     invalid: directCodexBase.invalid || codexConfigInvalid || codexToml.invalid,
   };
 
@@ -1043,10 +1103,11 @@ export function discoverLocalOmniRoute(
   const sharedHostUrl = !hostUrlsAmbiguous ? explicitShared.baseUrl : undefined;
 
   // If ~/.codex/config.toml explicitly selected a model_provider whose table defines
-  // no base_url (e.g. built-in OpenAI), Codex does not talk to the gateway: keep
-  // the discovered Codex key off any gateway URL found on this host.
+  // no base_url (e.g. built-in OpenAI), or points Codex at a URL that is not bound
+  // to OMNIROUTE_API_KEY, Codex does not use this key with the gateway: keep the
+  // discovered Codex key off any gateway URL found on this host.
   const codexBlocked =
-    codexToml.hasExplicitModelProvider &&
+    (codexToml.hasExplicitModelProvider || codexTomlUnbound) &&
     (hostAll.baseUrl !== undefined || hostUrlsAmbiguous);
 
   return {

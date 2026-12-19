@@ -1727,3 +1727,49 @@ describe("OmniRouteUsageAdapter reading validation", () => {
     expect(complete.usage.planLabel).toBe("Ultra · 7d $1.50");
   });
 });
+
+describe("OmniRouteUsageAdapter overflow and spend lower bound", () => {
+  const agyTarget = makeTarget({
+    id: "omniroute:antigravity",
+    providerId: "acp-antigravity",
+    gatewayProviderHint: "agy",
+    label: "Antigravity (OmniRoute)",
+  });
+
+  async function collectStatus(body: unknown) {
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async () => jsonResponse(body),
+    });
+    return adapter.collect(agyTarget, {
+      refresh: true,
+      signal: new AbortController().signal,
+      nowMs: NOW_MS,
+    });
+  }
+
+  it("reports an error instead of 0% when a budget percentage overflows", async () => {
+    const result = await collectStatus({
+      apiKey: { id: "key-agy", name: "Antigravity Key" },
+      limits: [
+        { metric: "requests", window: "daily", limit: 1, used: 1e308, resetAt: FUTURE_5H },
+      ],
+    });
+    expect(result.usage.status).toBe("error");
+  });
+
+  it("rounds an incomplete 7-day spend down to whole cents", async () => {
+    for (const [usd, label] of [
+      [1.236, "7d ≥$1.23"],
+      [0.29, "7d ≥$0.29"],
+    ] as const) {
+      const result = await collectStatus({
+        apiKey: { id: "key-agy", name: "Antigravity Key" },
+        usage: { weekly: { listPriceUsd: usd, unpricedRequests: 1 } },
+        limits: [
+          { metric: "requests", window: "daily", limit: 10, used: 1, resetAt: FUTURE_5H },
+        ],
+      });
+      expect(result.usage.planLabel).toBe(label);
+    }
+  });
+});

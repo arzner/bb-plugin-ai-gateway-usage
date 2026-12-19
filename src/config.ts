@@ -6,6 +6,7 @@ import {
   discoverLocalOmniRoute,
   normalizeGatewayBaseUrl,
   parseDotenvDetailed,
+  parseRawKeyFile,
   readRestrictedLocalFile,
   type DiscoveredOmniRouteConfig,
   type DiscoveredProviderUrlState,
@@ -270,17 +271,17 @@ function readExtraTargetKeyFile(
     }
     return { apiKey: value };
   }
-  const firstLine = read.content
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !line.startsWith("#"));
-  if (!firstLine) {
+  // Without keyEnvVar the file must hold exactly one bare token. A file with
+  // assignments (`NAME=value`) or quoting needs an explicit keyEnvVar, so a
+  // different service's variable is never sent as the gateway key.
+  const token = parseRawKeyFile(read.content);
+  if (!token || /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/u.test(token) || /^["']/u.test(token)) {
     return {
       apiKey: null,
-      warning: `Skipped target "${entry.id}": keyFile is empty`,
+      warning: `Skipped target "${entry.id}": keyFile must contain exactly one bare key; set keyEnvVar for files with NAME=value lines`,
     };
   }
-  return { apiKey: firstLine };
+  return { apiKey: token };
 }
 
 function providerUrlStateForKeySetting(
@@ -415,35 +416,51 @@ function resolveExtraTargetBaseUrl(
 }
 
 /**
- * Decide the single gateway origin each secret key setting may be sent to.
- * The built-in target's origin, when it is registered with the explicit key,
- * is authoritative. Otherwise every extra target using the setting must agree
- * on one origin; on disagreement the setting maps to `null` and all of its
- * extra targets are rejected, so the outcome never depends on their order.
+ * Enforce that every API key is sent to exactly one gateway origin, whatever
+ * its source (secret setting, auto-discovery, or keyFile). Built-in targets
+ * are authoritative: an extra target may reuse a built-in target's key only on
+ * the same origin. Keys used by several targets on different origins without
+ * such an authority are rejected for all of them, so the outcome never depends
+ * on the order of targets. Warnings name targets, never keys.
  */
-function allowedSecretSlotOrigins(
-  entries: readonly ExtraTargetEntry[],
-  builtInOrigins: ReadonlyMap<SecretKeySettingName, string>,
-  resolveOrigin: (entry: ExtraTargetEntry) => string | null,
-): Map<SecretKeySettingName, string | null> {
-  const extraOrigins = new Map<SecretKeySettingName, Set<string>>();
-  for (const entry of entries) {
-    if (!entry.keySetting || builtInOrigins.has(entry.keySetting)) {
+function enforceSingleOriginPerKey(
+  builtIns: readonly GatewayKeyTarget[],
+  extras: readonly GatewayKeyTarget[],
+  warnings: string[],
+): GatewayKeyTarget[] {
+  const builtInOrigins = new Map<string, Set<string>>();
+  const extraOrigins = new Map<string, Set<string>>();
+  for (const [targets, origins] of [
+    [builtIns, builtInOrigins],
+    [extras, extraOrigins],
+  ] as const) {
+    for (const target of targets) {
+      const set = origins.get(target.apiKey) ?? new Set<string>();
+      set.add(target.baseUrl);
+      origins.set(target.apiKey, set);
+    }
+  }
+
+  const allowedOrigin = (apiKey: string): string | null => {
+    const fromBuiltIns = builtInOrigins.get(apiKey);
+    if (fromBuiltIns) {
+      return fromBuiltIns.size === 1 ? [...fromBuiltIns][0]! : null;
+    }
+    const fromExtras = extraOrigins.get(apiKey);
+    return fromExtras && fromExtras.size === 1 ? [...fromExtras][0]! : null;
+  };
+
+  const accepted: GatewayKeyTarget[] = [];
+  for (const target of [...builtIns, ...extras]) {
+    if (allowedOrigin(target.apiKey) === target.baseUrl) {
+      accepted.push(target);
       continue;
     }
-    const origin = resolveOrigin(entry);
-    if (origin === null) {
-      continue;
-    }
-    const slotOrigins = extraOrigins.get(entry.keySetting) ?? new Set<string>();
-    slotOrigins.add(origin);
-    extraOrigins.set(entry.keySetting, slotOrigins);
+    warnings.push(
+      `Skipped target "${target.id}": its API key would be sent to more than one gateway origin. A key is only ever sent to one gateway; use a separate key for another gateway.`,
+    );
   }
-  const allowed = new Map<SecretKeySettingName, string | null>(builtInOrigins);
-  for (const [slot, slotOrigins] of extraOrigins) {
-    allowed.set(slot, slotOrigins.size === 1 ? [...slotOrigins][0]! : null);
-  }
-  return allowed;
+  return accepted;
 }
 
 export function resolveGatewayConfig(
@@ -488,7 +505,6 @@ export function resolveGatewayConfig(
     providerId: string;
     gatewayProviderHint: string;
     label: string;
-    keySetting: SecretKeySettingName;
     explicitKey: string | null;
     discoveredKey: string | null;
     discoveredUrlState: {
@@ -502,7 +518,6 @@ export function resolveGatewayConfig(
       providerId: "codex",
       gatewayProviderHint: "codex",
       label: "Codex (OmniRoute)",
-      keySetting: "omnirouteCodexKey",
       explicitKey: trimNonEmpty(settings.omnirouteCodexKey),
       discoveredKey: discovered.codexKey ?? null,
       discoveredUrlState: discovered.providerUrls.codex,
@@ -512,7 +527,6 @@ export function resolveGatewayConfig(
       providerId: "claude-code",
       gatewayProviderHint: "claude",
       label: "Claude Code (OmniRoute)",
-      keySetting: "omnirouteClaudeKey",
       explicitKey: trimNonEmpty(settings.omnirouteClaudeKey),
       discoveredKey: discovered.claudeKey ?? null,
       discoveredUrlState: discovered.providerUrls.claude,
@@ -522,7 +536,6 @@ export function resolveGatewayConfig(
       providerId: "acp-antigravity",
       gatewayProviderHint: "agy",
       label: "Antigravity (OmniRoute)",
-      keySetting: "omnirouteAntigravityKey",
       explicitKey: trimNonEmpty(settings.omnirouteAntigravityKey),
       discoveredKey: discovered.antigravityKey ?? null,
       discoveredUrlState: discovered.providerUrls.antigravity,
@@ -534,9 +547,6 @@ export function resolveGatewayConfig(
   const skippedMismatchedDiscovered: string[] = [];
   const skippedAmbiguousDiscovered: string[] = [];
   const skippedNoUrlDiscovered: string[] = [];
-  // Gateway origin each secret key setting is bound to by its built-in target.
-  // A secret key is only ever sent to one gateway origin.
-  const secretSlotOrigins = new Map<SecretKeySettingName, string>();
 
   for (const spec of builtInSpecs) {
     if (spec.explicitKey) {
@@ -564,7 +574,6 @@ export function resolveGatewayConfig(
         baseUrl: resolvedBaseUrl,
         apiKey: spec.explicitKey,
       });
-      secretSlotOrigins.set(spec.keySetting, resolvedBaseUrl);
       continue;
     }
 
@@ -633,6 +642,7 @@ export function resolveGatewayConfig(
     );
   }
 
+  const extraTargets: GatewayKeyTarget[] = [];
   const rawExtra = settings.extraTargetsJson.trim();
   if (rawExtra.length > 0 && rawExtra !== "[]") {
     let parsedJson: unknown;
@@ -649,19 +659,6 @@ export function resolveGatewayConfig(
           `Ignored invalid extraTargetsJson: ${parsed.error.issues[0]?.message ?? "schema mismatch"}.`,
         );
       } else {
-        const slotOrigins = allowedSecretSlotOrigins(
-          parsed.data,
-          secretSlotOrigins,
-          (entry) =>
-            RESERVED_BUILTIN_TARGET_IDS.has(entry.id) || targetMap.has(entry.id)
-              ? null
-              : resolveExtraTargetBaseUrl(
-                  entry,
-                  explicitBaseUrl,
-                  sharedHostUrl,
-                  discovered,
-                ).baseUrl,
-        );
         for (const entry of parsed.data) {
           if (RESERVED_BUILTIN_TARGET_IDS.has(entry.id) || targetMap.has(entry.id)) {
             warnings.push(
@@ -683,15 +680,6 @@ export function resolveGatewayConfig(
             continue;
           }
           const resolvedBaseUrl = baseUrlResolution.baseUrl;
-          if (
-            entry.keySetting &&
-            slotOrigins.get(entry.keySetting) !== resolvedBaseUrl
-          ) {
-            warnings.push(
-              `Skipped target "${entry.id}": secret setting "${entry.keySetting}" would be sent to more than one gateway origin. A secret key is only ever sent to one gateway; use a separate key for another gateway.`,
-            );
-            continue;
-          }
 
           let apiKey: string | null = null;
           if (entry.keySetting) {
@@ -717,7 +705,7 @@ export function resolveGatewayConfig(
             continue;
           }
 
-          targetMap.set(entry.id, {
+          extraTargets.push({
             id: entry.id,
             adapter: entry.adapter,
             providerId: entry.providerId,
@@ -733,10 +721,16 @@ export function resolveGatewayConfig(
     }
   }
 
+  const targets = enforceSingleOriginPerKey(
+    Array.from(targetMap.values()),
+    extraTargets,
+    warnings,
+  );
+
   return {
     sourceLabel,
-    targets: Array.from(targetMap.values()),
-    missingBaseUrl: targetMap.size === 0 && anyKeyWithoutBaseUrl,
+    targets,
+    missingBaseUrl: targets.length === 0 && anyKeyWithoutBaseUrl,
     warnings,
   };
 }

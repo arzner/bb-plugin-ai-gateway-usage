@@ -417,7 +417,12 @@ base_url = "https://gateway.example.com/v1" # gateway endpoint
     const codexToml = path.join(codexDir, "config.toml");
     fs.writeFileSync(
       codexToml,
-      `base_url = "https://gateway.example.com/v1"\n`,
+      [
+        'model_provider = "omniroute"',
+        "[model_providers.omniroute]",
+        'base_url = "https://gateway.example.com/v1"',
+        'env_key = "OMNIROUTE_API_KEY"',
+      ].join("\n"),
     );
     fs.chmodSync(codexToml, 0o644);
 
@@ -769,6 +774,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
         'model_provider = "omniroute"',
         "[model_providers.omniroute]",
         'base_url = "https://gw-c.example.com/v1"',
+        'env_key = "OMNIROUTE_API_KEY"',
       ].join("\n"),
     );
     fs.chmodSync(codexToml, 0o644);
@@ -1719,5 +1725,160 @@ describe("final review: key-to-gateway binding and key file modes", () => {
         true,
       );
     }
+  });
+});
+
+describe("final review round 2: Codex profiles, key files, one origin per key", () => {
+  function settings(
+    overrides: Partial<PluginSettingsSnapshot> = {},
+  ): PluginSettingsSnapshot {
+    return {
+      sourceLabel: "AI Gateway",
+      autoDiscoverLocalOmniRoute: true,
+      omnirouteBaseUrl: "",
+      omnirouteCodexKey: undefined,
+      omnirouteClaudeKey: undefined,
+      omnirouteAntigravityKey: undefined,
+      extraTargetsJson: "[]",
+      ...overrides,
+    };
+  }
+
+  function makeHome(prefix: string, codexToml: string, env: string[]): string {
+    const homeDir = makeTempDir(prefix);
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(bbDir, "omniroute-runtime.env"), env.join("\n"), {
+      mode: 0o600,
+    });
+    fs.writeFileSync(path.join(codexDir, "config.toml"), codexToml, { mode: 0o600 });
+    return homeDir;
+  }
+
+  const PROVIDERS = [
+    "[model_providers.omniroute]",
+    'base_url = "https://omniroute.example.com/v1"',
+    'env_key = "OMNIROUTE_API_KEY"',
+    "[model_providers.other]",
+    'base_url = "https://other-gw.example.com/v1"',
+    'env_key = "OTHER_GATEWAY_KEY"',
+  ];
+
+  it("follows the active Codex profile and its env_key", () => {
+    const viaProfile = makeHome(
+      "fake-home-profile-",
+      [
+        'model_provider = "other"',
+        'profile = "work"',
+        "[profiles.work]",
+        'model_provider = "omniroute"',
+        ...PROVIDERS,
+      ].join("\n"),
+      ["OMNIROUTE_API_KEY=sk-codex"],
+    );
+    const resolved = resolveGatewayConfig(settings(), { homeDir: viaProfile });
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([
+      ["omniroute:codex", "https://omniroute.example.com"],
+    ]);
+
+    // The active provider sends a different key: its URL never gets OMNIROUTE_API_KEY,
+    // not even through an explicit omnirouteBaseUrl.
+    const otherKey = makeHome(
+      "fake-home-other-key-",
+      ['model_provider = "other"', ...PROVIDERS].join("\n"),
+      ["OMNIROUTE_API_KEY=sk-codex"],
+    );
+    expect(resolveGatewayConfig(settings(), { homeDir: otherKey }).targets).toEqual([]);
+    expect(
+      resolveGatewayConfig(
+        settings({ omnirouteBaseUrl: "https://omniroute.example.com" }),
+        { homeDir: otherKey },
+      ).targets,
+    ).toEqual([]);
+
+    // A profile without a matching table is invalid.
+    expect(
+      parseCodexConfigBaseUrlDetailed(
+        ['profile = "missing"', 'model_provider = "omniroute"', ...PROVIDERS].join("\n"),
+      ).invalid,
+    ).toBe(true);
+  });
+
+  it("never sends a key read from a keyFile to a second gateway origin", () => {
+    const homeDir = makeTempDir("fake-home-keyfile-origin-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      "ANTHROPIC_BASE_URL=https://gw-a.example.com\n",
+      { mode: 0o600 },
+    );
+    const claudeKey = path.join(bbDir, "omniroute-claude.key");
+    fs.writeFileSync(claudeKey, "sk-claude\n", { mode: 0o600 });
+
+    const resolved = resolveGatewayConfig(
+      settings({
+        extraTargetsJson: JSON.stringify([
+          {
+            id: "claude-gw-b",
+            adapter: "omniroute",
+            providerId: "claude-code",
+            label: "Claude (gw-b)",
+            baseUrl: "https://gw-b.example.com",
+            keyFile: claudeKey,
+          },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([
+      ["omniroute:claude-code", "https://gw-a.example.com"],
+    ]);
+    expect(
+      resolved.warnings.some(
+        (w) => w.includes("claude-gw-b") && w.includes("more than one gateway"),
+      ),
+    ).toBe(true);
+    expect(resolved.warnings.join("\n")).not.toContain("sk-claude");
+  });
+
+  it("requires keyEnvVar for key files with NAME=value lines", () => {
+    const dir = makeTempDir("fake-keyfiles-");
+    const envLike = path.join(dir, "multi.env");
+    fs.writeFileSync(envLike, "OTHER_SERVICE_TOKEN=sk-other\nOMNIROUTE_KEY=sk-omni\n", {
+      mode: 0o600,
+    });
+    const bare = path.join(dir, "bare.key");
+    fs.writeFileSync(bare, "# comment\nsk-bare\n", { mode: 0o600 });
+    const target = (id: string, keyFile: string, keyEnvVar?: string) => ({
+      id,
+      adapter: "omniroute",
+      providerId: "codex",
+      label: id,
+      baseUrl: `https://${id}.example.com`,
+      keyFile,
+      ...(keyEnvVar ? { keyEnvVar } : {}),
+    });
+
+    const resolved = resolveGatewayConfig(
+      settings({
+        autoDiscoverLocalOmniRoute: false,
+        extraTargetsJson: JSON.stringify([
+          target("no-env-var", envLike),
+          target("with-env-var", envLike, "OMNIROUTE_KEY"),
+          target("bare", bare),
+        ]),
+      }),
+      { homeDir: dir },
+    );
+    expect(resolved.targets.map((t) => [t.id, t.apiKey])).toEqual([
+      ["with-env-var", "sk-omni"],
+      ["bare", "sk-bare"],
+    ]);
+    expect(
+      resolved.warnings.some((w) => w.includes("no-env-var") && w.includes("keyEnvVar")),
+    ).toBe(true);
   });
 });

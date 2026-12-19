@@ -60,7 +60,7 @@ bb plugin config ai-gateway-usage set sourceLabel "AI Gateway"
 | `omnirouteCodexKey` | `secret` | — | Virtual API key for OpenAI Codex (`codex`). |
 | `omnirouteClaudeKey` | `secret` | — | Virtual API key for Anthropic Claude Code (`claude-code`). |
 | `omnirouteAntigravityKey` | `secret` | — | Virtual API key for Google Antigravity ACP (`acp-antigravity`). |
-| `extraTargetsJson` | `string` (JSON) | `"[]"` | Optional JSON array of additional targets referencing a `keySetting` or an absolute `0600` `keyFile` (plus optional `keyEnvVar`). Never embed raw API keys here. |
+| `extraTargetsJson` | `string` (JSON) | `"[]"` | Optional JSON array of additional targets referencing a `keySetting` or an absolute `0600` `keyFile` (a single bare key, or `keyEnvVar` for files with `NAME=value` lines). Never embed raw API keys here. |
 
 Explicit BB settings always take precedence over auto-discovered values.
 
@@ -70,9 +70,9 @@ When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server u
 
 - `~/.config/bb/omniroute-runtime.env` (must be owned by the current UID and mode `0600` or `0400`): reads `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), and gateway URLs from `OMNIROUTE_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
 - `~/.config/bb/omniroute-claude.key` (must be owned by the current UID and mode `0600` or `0400`): reads a single-line raw virtual key for `claude-code`.
-- `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked): parses the active `base_url` with a fail-closed TOML v1.0 parser so per-provider gateway attribution and cross-provider origin conflicts are always enforced.
+- `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked): parses the active provider (top-level `model_provider`, or the one selected by the active `profile`) with a fail-closed TOML v1.0 parser. Its `base_url` is used for the Codex key only when that provider declares `env_key = "OMNIROUTE_API_KEY"`; otherwise it never receives the key.
 
-Each provider uses only its own gateway URL: `OMNIROUTE_BASE_URL` (shared by all providers), its provider-specific variable (`OPENAI_BASE_URL` or `config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity), or the explicit `omnirouteBaseUrl` setting. A key is never sent to another provider's URL, and one secret key setting is never sent to two gateway origins.
+Each provider uses only its own gateway URL: `OMNIROUTE_BASE_URL` (shared by all providers), its provider-specific variable (`OPENAI_BASE_URL` or `config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity), or the explicit `omnirouteBaseUrl` setting. A key is never sent to another provider's URL, and one key (from a secret setting, auto-discovery, or a `keyFile`) is never sent to two gateway origins.
 
 Secret files with any mode other than `0600` or `0400` (such as `0644` or `0700`), group/world-writable `config.toml`, symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
 
