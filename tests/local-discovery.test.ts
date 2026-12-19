@@ -2063,3 +2063,35 @@ describe("final review round 4: bindings survive explicit keys, unbound Codex pr
     expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
   });
 });
+
+describe("final review round 5: explicitly selected unbound Codex provider", () => {
+  it("does not register the Codex key when model_provider has neither base_url nor env_key", () => {
+    const homeDir = makeTempDir("fake-home-openai-provider-");
+    const bbDir = path.join(homeDir, ".config", "bb");
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(codexDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(bbDir, "omniroute-runtime.env"),
+      ["OPENAI_BASE_URL=https://new-gw.example.com/v1", "OMNIROUTE_API_KEY=sk-old-codex"].join(
+        "\n",
+      ),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(path.join(codexDir, "config.toml"), 'model_provider = "openai"\n', {
+      mode: 0o600,
+    });
+
+    expect(discoverLocalOmniRoute({ homeDir }).providerUrls.codex.tainted).toBe(true);
+    const resolved = resolveGatewayConfig(
+      {
+        sourceLabel: "AI Gateway",
+        autoDiscoverLocalOmniRoute: true,
+        omnirouteBaseUrl: "",
+        extraTargetsJson: "[]",
+      },
+      { homeDir },
+    );
+    expect(resolved.targets.some((t) => t.id === "omniroute:codex")).toBe(false);
+  });
+});

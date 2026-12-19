@@ -1080,13 +1080,15 @@ export function discoverLocalOmniRoute(
   const codexTomlBound =
     codexToml.baseUrl !== undefined && codexToml.envKey === CODEX_KEY_ENV_VAR;
   const codexTomlUnbound = codexToml.baseUrl !== undefined && !codexTomlBound;
-  // The active Codex provider talks to a URL that is not bound to
-  // OMNIROUTE_API_KEY (it declares a different env_key, or none and uses its own
-  // auth): OMNIROUTE_API_KEY is not Codex's key here, so no URL may receive it,
-  // not even a matching OPENAI_BASE_URL. Matching addresses do not prove
-  // matching credentials. Decided before any URL is chosen.
+  // Codex does not send OMNIROUTE_API_KEY when config.toml explicitly selects a
+  // provider that is not bound to it (a different env_key, or none, e.g. the
+  // built-in "openai" provider with its own auth), or points Codex at a URL
+  // without that binding. Then OMNIROUTE_API_KEY is not Codex's key, so no URL
+  // may receive it, not even OPENAI_BASE_URL: matching or leftover addresses do
+  // not prove matching credentials. Decided before any URL is chosen.
   const codexKeyUnbound =
     codexTomlUnbound ||
+    (codexToml.hasExplicitModelProvider && codexToml.envKey !== CODEX_KEY_ENV_VAR) ||
     (codexToml.envKey !== undefined && codexToml.envKey !== CODEX_KEY_ENV_VAR);
   const directCodexBase = resolveCandidateUrls([
     envVars.OMNIROUTE_BASE_URL,
