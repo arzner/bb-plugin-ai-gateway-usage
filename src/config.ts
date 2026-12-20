@@ -491,6 +491,7 @@ export function resolveGatewayConfig(
           claude: { baseUrl: undefined, tainted: false },
           antigravity: { baseUrl: undefined, tainted: false },
         },
+        claudeKeyUrl: { baseUrl: undefined, tainted: false },
         codexKey: undefined,
         claudeKey: undefined,
         antigravityKey: undefined,
@@ -518,11 +519,10 @@ export function resolveGatewayConfig(
     label: string;
     explicitKey: string | null;
     discoveredKey: string | null;
-    discoveredUrlState: {
-      baseUrl?: string;
-      tainted: boolean;
-      reason?: "conflict" | "invalid" | "ambiguous_host";
-    };
+    /** URL state for any key of this provider (explicit settings). */
+    discoveredUrlState: DiscoveredProviderUrlState;
+    /** URL state for the discovered key itself. */
+    discoveredKeyUrlState: DiscoveredProviderUrlState;
   }> = [
     {
       id: "omniroute:codex",
@@ -532,6 +532,7 @@ export function resolveGatewayConfig(
       explicitKey: trimNonEmpty(settings.omnirouteCodexKey),
       discoveredKey: discovered.codexKey ?? null,
       discoveredUrlState: discovered.providerUrls.codex,
+      discoveredKeyUrlState: discovered.providerUrls.codex,
     },
     {
       id: "omniroute:claude-code",
@@ -541,6 +542,7 @@ export function resolveGatewayConfig(
       explicitKey: trimNonEmpty(settings.omnirouteClaudeKey),
       discoveredKey: discovered.claudeKey ?? null,
       discoveredUrlState: discovered.providerUrls.claude,
+      discoveredKeyUrlState: discovered.claudeKeyUrl,
     },
     {
       id: "omniroute:acp-antigravity",
@@ -550,6 +552,7 @@ export function resolveGatewayConfig(
       explicitKey: trimNonEmpty(settings.omnirouteAntigravityKey),
       discoveredKey: discovered.antigravityKey ?? null,
       discoveredUrlState: discovered.providerUrls.antigravity,
+      discoveredKeyUrlState: discovered.providerUrls.antigravity,
     },
   ];
 
@@ -576,10 +579,10 @@ export function resolveGatewayConfig(
     if (!spec.discoveredKey) {
       continue;
     }
-    if (spec.discoveredUrlState.tainted) {
+    if (spec.discoveredKeyUrlState.tainted) {
       recordKnownOrigin(spec.discoveredKey, null);
-    } else if (spec.discoveredUrlState.baseUrl) {
-      recordKnownOrigin(spec.discoveredKey, spec.discoveredUrlState.baseUrl);
+    } else if (spec.discoveredKeyUrlState.baseUrl) {
+      recordKnownOrigin(spec.discoveredKey, spec.discoveredKeyUrlState.baseUrl);
     }
   }
 
@@ -616,12 +619,12 @@ export function resolveGatewayConfig(
       continue;
     }
 
-    if (spec.discoveredUrlState.tainted) {
+    if (spec.discoveredKeyUrlState.tainted) {
       skippedAmbiguousDiscovered.push(spec.id);
       continue;
     }
 
-    const providerDiscoveredUrl = spec.discoveredUrlState.baseUrl ?? null;
+    const providerDiscoveredUrl = spec.discoveredKeyUrlState.baseUrl ?? null;
     if (explicitBaseUrl !== null) {
       if (
         providerDiscoveredUrl !== null &&

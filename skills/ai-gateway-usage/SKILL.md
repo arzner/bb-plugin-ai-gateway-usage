@@ -25,6 +25,7 @@ Inspect or update settings with `bb plugin config ai-gateway-usage`:
   - `~/.config/bb/omniroute-runtime.env` (`0600` strict: `OMNIROUTE_API_KEY`, `GEMINI_API_KEY`, `OMNIROUTE_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`)
   - `~/.config/bb/omniroute-claude.key` (`0600` strict: single-line raw virtual key)
   - `~/.codex/config.toml` (always inspected alongside the runtime files; symlink, UID, and non-group/world-writable checked; parsed with a fail-closed TOML v1.0 parser for Codex's active `base_url`)
+  - `~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json` (same checks, strict JSON): `env.ANTHROPIC_BASE_URL` for the Claude Code key, only when `apiKeyHelper` or an inline `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` shows Claude Code sends `~/.config/bb/omniroute-claude.key`
 - `omnirouteBaseUrl` (string, default `""`): Gateway base URL (`https://gateway.example.com`); trailing `/v1`, `/api/v1`, or `/v1beta` segments are stripped automatically. Embedded URL credentials are rejected.
 - `omnirouteCodexKey` (secret string): OmniRoute virtual key for OpenAI Codex (`codex`).
 - `omnirouteClaudeKey` (secret string): OmniRoute virtual key for Anthropic Claude Code (`claude-code`).
