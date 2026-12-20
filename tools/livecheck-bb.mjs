@@ -93,8 +93,9 @@ import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
 // network guard, option parsing): a failed report is written first and only
 // the final one replaces it, so a run that stops early never leaves an
 // earlier report. Given more than once, it is refused after parsing.
-const outArgs = process.argv
-  .slice(2)
+const rawArgs = process.argv.slice(2);
+// Options end at `--`, as for parseArgs.
+const outArgs = (rawArgs.includes("--") ? rawArgs.slice(0, rawArgs.indexOf("--")) : rawArgs)
   .flatMap((arg, i, all) => (arg === "--out" ? [all[i + 1]] : arg.startsWith("--out=") ? [arg.slice(6)] : []));
 const earlyOut = outArgs.length === 1 && outArgs[0] && !outArgs[0].startsWith("--") ? outArgs[0] : undefined;
 if (earlyOut) writeReportFile(earlyOut, "## Live check on a throwaway bb\n\n**Failed**: the run did not finish; see the CI log.\n");
