@@ -226,7 +226,10 @@ export interface GatewayUsageAdapter {
 
 #### C. Per-Key Budgets (`limits[]`) & Spend Summary Badge (`planLabel`)
 - Append any active non-minute `limits[]` entry (`daily` / `weekly` / `monthly`) as a `kind: "custom"` window (`label: "Key 1d"` / `"Key 7d"` / `"Key 30d"`), setting `usedPercent: (entry.used / entry.limit) * 100` and, when `entry.metric === "usd"`, `cost: { usedUsdCents: Math.round(entry.used * 100), limitUsdCents: Math.round(entry.limit * 100) }`.
-- Format human-readable plan names (`"default_claude_max_5x"` -> `"Max 5x"`, `"prolite"` -> `"Prolite"`, `"Ultra"` -> `"Ultra"`) and combine with 7-day list-price spend in `planLabel` (e.g. `"Max 5x · 7d $1.42"`, or `"7d $0.26"` when no upstream plan is reported).
+- Format human-readable plan names (`"default_claude_max_5x"` -> `"Max 5x"`, `"prolite"` -> `"Prolite"`, `"Ultra"` -> `"Ultra"`) and combine with 7-day list-price spend in `planLabel` (e.g. `"Max 5x · 7d $1.42"`, or `"7d $0.26"` when no upstream plan is reported). When `usage.weekly.unpricedRequests > 0` the sum only covers priced requests and is shown as a lower bound (`"7d ≥$1.42"`).
+- A per-key budget with `limit: 0`, nothing used, and no `exceeded` flag has no defined percentage and is dropped before window labels are derived; `exceeded: true` (or any use) on a zero limit shows 100%.
+- An incomplete spend is truncated to whole cents on its shortest decimal form (`1.229999995` -> `≥$1.22`); sums beyond the safe cent range are a broken reading.
+- A quota entry whose `remainingPercentage` is outside `0..100` is a broken reading: the payload is rejected and the resource reports an error instead of a made-up percentage.
 - If `accountQuotas` is omitted (because `self:account-quota` is not yet granted on the key) **and** `limits[]` is empty, return a clear informational window or message guiding the operator to grant `self:account-quota` (or configure a key budget), while still surfacing the 7-day spend in `planLabel`.
 
 ---
@@ -236,7 +239,7 @@ export interface GatewayUsageAdapter {
 ### 5.1 Plugin Settings (`bb.settings.define`)
 - `sourceLabel`: `string` (default `"AI Gateway"`, displayed in the top-right source picker of **Provider usage**).
 - `autoDiscoverLocalOmniRoute`: `boolean` (default `true` — inspects standard `0600` local runtime files on the BB server host when explicit keys are left blank).
-- `omnirouteBaseUrl`: `string` (default `""`, falls back to discovered `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `~/.codex/config.toml` `base_url` origin).
+- `omnirouteBaseUrl`: `string` (default `""`). When empty, each provider uses only its own discovered origin: `OMNIROUTE_BASE_URL` (explicitly shared by all providers) or its provider-specific variable (`OPENAI_BASE_URL` / `~/.codex/config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity). A key never inherits another provider's URL; a provider without one is skipped with a warning.
 - `omnirouteCodexKey`: `string`, `secret: true`
 - `omnirouteClaudeKey`: `string`, `secret: true`
 - `omnirouteAntigravityKey`: `string`, `secret: true`
@@ -244,10 +247,13 @@ export interface GatewayUsageAdapter {
 
 ### 5.2 Safe Local Auto-Discovery Rules (Zero-Config on Standard BB Hosts)
 When `autoDiscoverLocalOmniRoute` is enabled on the BB server host:
-1. Check regular files owned by the current UID with `lstat` (reject symlinks on file and parent directories; require mode `(mode & 0o077) === 0` i.e. `0600`/`0400` for key files):
+1. Check regular files owned by the current UID with `lstat` (reject symlinks on file and parent directories; require the permission bits to be exactly `0600` or `0400` for key files):
    - `~/.config/bb/omniroute-runtime.env` -> `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), `GOOGLE_GEMINI_BASE_URL` (gateway origin).
    - `~/.config/bb/omniroute-claude.key` -> raw virtual key (`claude-code`).
 2. Explicit secret settings in `bb.settings` always override auto-discovered keys.
+3. A key is only ever sent to one gateway origin, whatever its source (secret setting, auto-discovery, or `keyFile`). Built-in targets are authoritative: an extra target may reuse a built-in target's key only on the same origin. A discovered key keeps its known gateway binding even when its built-in target is skipped or an explicit key setting replaces it, and a key whose discovered binding is ambiguous may not be used by any target. Without a built-in target, all targets using the key must agree on one origin, or they are all rejected.
+4. `~/.codex/config.toml` resolves the active provider through `profile` -> `[profiles.<name>].model_provider`, falling back to top-level `model_provider`. Its `base_url` serves the discovered Codex key only when the provider table declares `env_key = "OMNIROUTE_API_KEY"`. If `config.toml` explicitly selects a provider without that binding (a different `env_key`, or none, e.g. the built-in `openai` provider with its own auth, with or without a `base_url`), or points Codex at a `base_url` without it, the discovered Codex key gets no URL at all, not even a matching `OPENAI_BASE_URL`: matching addresses do not prove matching credentials.
+5. `~/.config/bb/omniroute-claude.key` and an extra target's `keyFile` without `keyEnvVar` must contain exactly one bare key; files with `NAME=value` lines or quotes are rejected (extra targets can read them with `keyEnvVar`).
 
 ---
 

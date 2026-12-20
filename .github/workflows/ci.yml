@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - name: Install BB CLI and verify build, SDK types, marketplace readiness, and livecheck
+        run: |
+          npm install -g bb-app@0.52.0 --no-audit --no-fund
+          npm run build
+          bb plugin types --check
+          bb plugin publish --check
+          npm run livecheck
+
+  # Tags every new package.json version that reaches main and publishes a
+  # GitHub release; the bb marketplace lists the plugin from these vX.Y.Z tags.
+  # Runs only after the checks of the same commit passed, and can be re-run:
+  # it creates whatever of tag and release is missing.
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "$(git rev-list -n 1 "$tag")" != "$(git rev-parse HEAD)" ] &&
+               ! git merge-base --is-ancestor "$tag" HEAD; then
+              echo "::error::$tag points at a commit that is not on main"
+              exit 1
+            fi
+            tagged_version=$(git show "$tag:package.json" | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.version ?? '');")
+            if [ "$tagged_version" != "$version" ]; then
+              echo "::error::$tag has package.json version '$tagged_version' instead of '$version'"
+              exit 1
+            fi
+            echo "$tag exists"
+          else
+            git -c user.name="github-actions[bot]" -c user.email="" tag -a "$tag" -m "Release $tag"
+            git push origin "$tag"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists"
+            exit 0
+          fi
+          # Notes: the CHANGELOG.md section of this version ("## X.Y.Z (bb A.B.C)") from the tagged commit.
+          git show "$tag:CHANGELOG.md" | awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) found = 1 }
+            found { print }
+          ' > notes.md
+          [ -s notes.md ] || echo "Release $tag" > notes.md
+          gh release create "$tag" --title "$tag" --notes-file notes.md --verify-tag
