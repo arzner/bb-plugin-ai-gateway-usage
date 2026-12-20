@@ -587,7 +587,7 @@ async function checkRealGateway(keys, proxy, recordDir) {
     const statusRecordings = [...new Set(proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.key))].sort();
     assert.deepEqual(
       statusRecordings,
-      secrets.map((_, index) => `key${index + 1}`).sort(),
+      [...new Set(secrets)].map((_, index) => `key${index + 1}`).sort(),
       "every key must have exactly one recorded /v1/me/status response",
     );
     lines.push(`recorded ${proxy.recorded.length} sanitized response(s) into ${recordDir}`);

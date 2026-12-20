@@ -23,6 +23,8 @@ import http from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { containsKey } from "./livecheck-scenarios.mjs";
+
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const FIXTURE_DIR = join(ROOT, "tests", "fixtures", "omniroute");
 
@@ -62,8 +64,22 @@ function respond(res, reply) {
 const NUM = { kind: "num" };
 const BOOL = { kind: "bool" };
 const TIME = { kind: "time" };
-/** Short enum-like strings (provider, plan, metric, window, unit, ...). */
-const ENUM = { kind: "enum" };
+/** A value kept only when it is in the given list of known values; else aliased. */
+const oneOf = (pattern) => ({ kind: "enum", pattern });
+const PROVIDER = oneOf(/^(?:codex|openai|claude|anthropic|agy|antigravity|gemini|google)$/u);
+/** Public subscription plan names; a customer's own plan name becomes an alias. */
+const PLAN = oneOf(
+  /^(?:default_)?(?:claude_|codex_|openai_)?(?:free|go|plus|pro|prolite|max|max_5x|max_20x|ultra|team|business|enterprise|education|edu)$/iu,
+);
+const METRIC = oneOf(/^(?:usd|tokens|requests)$/u);
+const TOKEN_METRIC = oneOf(/^(?:input|output|total|cacheRead|cacheCreation|reasoning)$/u);
+const WINDOW = oneOf(/^(?:minute|hourly|daily|weekly|monthly|1h|5h|1d|7d|30d)$/u);
+const SOURCE = oneOf(/^(?:budget|policy|key|limit)$/u);
+const UNIT = oneOf(/^(?:percent|usd|tokens|requests)$/u);
+const SHARE_STATUS = oneOf(/^(?:active|idle|exhausted|exceeded|paused)$/u);
+const CURRENCY = oneOf(/^USD$/u);
+const SCOPE_TYPE = oneOf(/^(?:global|key|user|team|project|model)$/u);
+const WINDOW_KIND = oneOf(/^(?:five-hour|daily|weekly|custom|session)$/u);
 /** Identifiers and free text of any type: replaced by a stable alias. */
 const ALIAS = { kind: "alias" };
 /** Model window labels such as "weekly sonnet (7d)". */
@@ -82,37 +98,37 @@ const STATUS_SCHEMA = obj({
   apiKey: obj({ id: ALIAS, name: ALIAS }),
   usage: obj({
     cost: obj({
-      period: ENUM, currency: ENUM, usedUsd: NUM, limitUsd: NUM, remainingUsd: NUM,
+      period: WINDOW, currency: CURRENCY, usedUsd: NUM, limitUsd: NUM, remainingUsd: NUM,
       usedPercent: NUM, resetAt: TIME, listPriceUsd: NUM,
     }),
     daily: PERIOD,
     weekly: PERIOD,
   }),
   limits: arr(obj({
-    id: ALIAS, source: ENUM, metric: ENUM, tokenMetric: ENUM,
-    scope: obj({ type: ENUM, value: ALIAS }),
-    window: ENUM, limit: NUM, used: NUM, utilization: NUM, exceeded: BOOL, resetAt: TIME,
+    id: ALIAS, source: SOURCE, metric: METRIC, tokenMetric: TOKEN_METRIC,
+    scope: obj({ type: SCOPE_TYPE, value: ALIAS }),
+    window: WINDOW, limit: NUM, used: NUM, utilization: NUM, exceeded: BOOL, resetAt: TIME,
   })),
   accountQuotas: arr(obj({
-    provider: ENUM, connectionId: ALIAS, label: ALIAS, available: BOOL, reason: ALIAS,
-    stale: BOOL, fetchedAt: TIME, plan: ENUM,
+    provider: PROVIDER, connectionId: ALIAS, label: ALIAS, available: BOOL, reason: ALIAS,
+    stale: BOOL, fetchedAt: TIME, plan: PLAN,
     quotas: windows(obj({ usedPercentage: NUM, remainingPercentage: NUM, used: NUM, total: NUM, resetAt: TIME })),
   })),
 });
 const QUOTA_SCHEMA = obj({
-  provider: ENUM,
+  provider: PROVIDER,
   pools: arr(obj({
     id: ALIAS, ref: ALIAS, name: ALIAS, weight: NUM,
-    cap: obj({ unit: ENUM, value: NUM }),
+    cap: obj({ unit: UNIT, value: NUM }),
     accounts: arr(obj({
-      connectionId: ALIAS, provider: ENUM, slot: ALIAS, label: ALIAS,
+      connectionId: ALIAS, provider: PROVIDER, slot: ALIAS, label: ALIAS,
       modelWindows: obj({
-        windows: arr(obj({ id: ALIAS, label: WINDOW_LABEL, usedPercent: NUM, resetAt: TIME, window: ENUM, kind: ENUM })),
+        windows: arr(obj({ id: ALIAS, label: WINDOW_LABEL, usedPercent: NUM, resetAt: TIME, window: WINDOW, kind: WINDOW_KIND })),
       }),
       dimensions: arr(obj({
-        id: ALIAS, key: ALIAS, name: ALIAS, label: ALIAS, window: ENUM, unit: ENUM,
+        id: ALIAS, key: ALIAS, name: ALIAS, label: ALIAS, window: WINDOW, unit: UNIT,
         account: obj({ usedPercent: NUM, resetAt: TIME }),
-        yourShare: obj({ status: ENUM, fairShare: NUM, consumed: NUM, remaining: NUM }),
+        yourShare: obj({ status: SHARE_STATUS, fairShare: NUM, consumed: NUM, remaining: NUM }),
       })),
     })),
   })),
@@ -125,18 +141,19 @@ export function recordingSchema(path) {
   return null;
 }
 
-const ENUM_VALUE = /^[a-z0-9][a-z0-9_]*(?:[ -][a-z0-9_()]+){0,3}$/iu;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
-const MODEL = "(?:opus|sonnet|haiku|claude|gpt|codex|spark|gemini|flash|pro)(?:[-.][a-z0-9]+){0,3}";
-/** Quota window names the adapter maps; anything else becomes `window-N`. */
+/** Public model families with an optional version, e.g. "sonnet-4.5"; no free suffix. */
+const MODEL = "(?:claude-)?(?:opus|sonnet|haiku)(?:-\\d+(?:\\.\\d+)?)?|spark";
+/** Exactly the quota window names the adapter maps; anything else becomes `window-N`. */
 const KNOWN_WINDOW = new RegExp(
-  "^(?:(?:session|weekly|daily)(?: \\((?:5h|7d|1d)\\))?|5h|7d|1d" +
-    "|gemini_(?:session|weekly)|claude_gpt_(?:session|weekly)" +
-    "|code_review(?:_weekly|_session|_5h)?" +
+  "^(?:session|weekly|session \\(5h\\)|weekly \\(7d\\)|5h|7d" +
+    "|gemini_session|gemini_weekly|claude_gpt_session|claude_gpt_weekly" +
+    "|code_review|code_review_weekly|code_review_session|code_review_5h" +
     `|${MODEL})$`,
-  "iu",
+  "u",
 );
-const KNOWN_WINDOW_LABEL = new RegExp(`^(?:(?:session|weekly|daily) )?(?:${MODEL} )?\\((?:5h|7d|1d)\\)$`, "iu");
+/** Model window labels such as "weekly sonnet (7d)". */
+const KNOWN_WINDOW_LABEL = new RegExp(`^(?:session|weekly) (?:${MODEL}) \\((?:5h|7d)\\)$`, "u");
 const EMAIL = /[^\s"@]+@[^\s"@]+\.[^\s"@]+/u;
 const TOKEN_LIKE = /\b(?:sk|pk|rk|key)[-_][A-Za-z0-9_-]{8,}/u;
 
@@ -148,8 +165,7 @@ const TOKEN_LIKE = /\b(?:sk|pk|rk|key)[-_][A-Za-z0-9_-]{8,}/u;
  * window names outside the known set become `window-N`. Throws when the result
  * still contains a known key, an e-mail address, or a token-like string.
  */
-export function sanitizeRecording(value, secrets, schema = STATUS_SCHEMA) {
-  const aliases = new Map();
+export function sanitizeRecording(value, secrets, schema = STATUS_SCHEMA, aliases = new Map()) {
   const alias = (raw, prefix) => {
     const id = `${prefix}:${JSON.stringify(raw)}`;
     if (!aliases.has(id)) aliases.set(id, `${prefix}-${aliases.size + 1}`);
@@ -166,11 +182,7 @@ export function sanitizeRecording(value, secrets, schema = STATUS_SCHEMA) {
       case "time":
         return typeof node === "string" && ISO_TIME.test(node) ? node : DROP;
       case "enum":
-        return typeof node === "string" && ENUM_VALUE.test(node) && node.length <= 48 && !TOKEN_LIKE.test(node)
-          ? node
-          : typeof node === "number" || typeof node === "boolean"
-            ? node
-            : alias(node, "redacted");
+        return typeof node === "string" && spec.pattern.test(node) ? node : alias(node, "redacted");
       case "alias":
         return alias(node, "redacted");
       case "windowLabel":
@@ -204,9 +216,7 @@ export function sanitizeRecording(value, secrets, schema = STATUS_SCHEMA) {
   const result = walk(value, schema);
   const sanitized = result === DROP ? {} : result;
   const text = JSON.stringify(sanitized);
-  for (const secret of secrets) {
-    if (secret && text.includes(secret)) throw new Error("recording still contains a key");
-  }
+  if (containsKey(text, secrets)) throw new Error("recording still contains a key");
   if (EMAIL.test(text) || TOKEN_LIKE.test(text)) {
     throw new Error("recording still contains an e-mail address or a token-like string");
   }
@@ -223,17 +233,22 @@ export function startMockOmniRoute({ routes = {}, upstream, recordDir, secrets =
   const requests = [];
   const recorded = [];
   const recordErrors = [];
-  const keyAlias = new Map(secrets.map((secret, index) => [secret, `key${index + 1}`]));
+  const keyAlias = new Map([...new Set(secrets)].map((secret, index) => [secret, `key${index + 1}`]));
+  // One alias table per run, so an id seen in /status and /quota keeps one alias.
+  const recordingAliases = new Map();
   const upstreamOrigin = upstream ? new URL(upstream).origin : undefined;
 
   const record = (key, url, body) => {
     try {
       const who = keyAlias.get(key);
       if (!who) throw new Error("request carried a key that is not in the keys file");
-      const sanitized = sanitizeRecording(JSON.parse(body), secrets, recordingSchema(url));
+      const sanitized = sanitizeRecording(JSON.parse(body), secrets, recordingSchema(url), recordingAliases);
+      const content = JSON.stringify(sanitized, null, 2) + "\n";
+      // Final check on exactly what goes to disk.
+      if (containsKey(content, secrets)) throw new Error("recording still contains a key");
       const name = `${who}${url.replace(/[^A-Za-z0-9]+/gu, "-")}.json`;
       mkdirSync(recordDir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(recordDir, name), JSON.stringify(sanitized, null, 2) + "\n", { mode: 0o600 });
+      writeFileSync(join(recordDir, name), content, { mode: 0o600 });
       recorded.push({ key: who, url, file: name });
     } catch (error) {
       recordErrors.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);

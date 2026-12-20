@@ -69,8 +69,9 @@ describe("live check recorder", () => {
     expect(sanitized.pools[0].id).toMatch(/^redacted-\d+$/u);
   });
 
-  it("refuses a recording that still contains a known key", () => {
-    expect(() => sanitizeRecording({ accountQuotas: [{ plan: "plainsecret1234" }] }, ["plainsecret1234"], STATUS)).toThrow(/key/u);
+  it("never keeps a key placed in an allowlisted field", () => {
+    const sanitized = sanitizeRecording({ accountQuotas: [{ plan: "plainsecret1234" }] }, ["plainsecret1234"], STATUS);
+    expect(containsKey(JSON.stringify(sanitized), ["plainsecret1234"])).toBe(false);
   });
 
   it("fills fixture timestamps relative to now", () => {
@@ -88,5 +89,75 @@ describe("live check key detection", () => {
     expect(redactKeys(`token ${key}`, [key])).toBe("token <redacted key>");
     expect(redactKeys("Sk Livecheck Codex 0001", [key])).toMatch(/withheld/u);
     expect(containsKey("Codex (OmniRoute) 32%", [key])).toBe(false);
+  });
+});
+
+describe("live check recorder, third review", () => {
+  it("aliases customer plans and deployment names and shares aliases across responses", () => {
+    const aliases = new Map();
+    const status = sanitizeRecording(
+      {
+        accountQuotas: [
+          {
+            provider: "claude",
+            connectionId: "conn-77",
+            plan: "Northbank Enterprise",
+            quotas: { "claude-northbank": { usedPercentage: 1 }, "claude-sonnet-4.5": { usedPercentage: 2 } },
+          },
+        ],
+      },
+      [],
+      STATUS,
+      aliases,
+    );
+    const quota = sanitizeRecording(
+      { pools: [{ accounts: [{ connectionId: "conn-77" }] }] },
+      [],
+      QUOTA,
+      aliases,
+    );
+    const text = JSON.stringify([status, quota]);
+    expect(text).not.toMatch(/northbank/iu);
+    expect(Object.keys(status.accountQuotas[0].quotas)).toEqual([
+      expect.stringMatching(/^window-\d+$/u),
+      "claude-sonnet-4.5",
+    ]);
+    expect(quota.pools[0].accounts[0].connectionId).toBe(status.accountQuotas[0].connectionId);
+  });
+
+  it("never writes a reformatted key to disk and reports nothing for punctuation-only keys", async () => {
+    const { createServer } = await import("node:http");
+    const { mkdtempSync, readdirSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    // @ts-expect-error -- plain ESM tool module without type declarations
+    const { startMockOmniRoute } = await import("../tools/mock-omniroute.mjs");
+    const key = "sk-echo-test-key-0001";
+    const upstream = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ usage: { cost: { period: "SK ECHO TEST KEY 0001", usedUsd: 1 } }, accountQuotas: [] }));
+    });
+    await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", () => done()));
+    const address = upstream.address() as { port: number };
+    const dir = mkdtempSync(join(tmpdir(), "aigw-rec-"));
+    const proxy = await startMockOmniRoute({
+      upstream: `http://127.0.0.1:${address.port}`,
+      recordDir: dir,
+      secrets: [key, key],
+    });
+    try {
+      const res = await fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${key}` } });
+      expect(res.status).toBe(200);
+      await res.text();
+      for (const file of readdirSync(dir)) {
+        expect(containsKey(readFileSync(join(dir, file), "utf8"), [key])).toBe(false);
+      }
+      expect(proxy.recorded.map((r: { key: string }) => r.key)).toEqual(["key1"]);
+      expect(proxy.recordErrors).toEqual([]);
+    } finally {
+      await proxy.close();
+      await new Promise<void>((done) => upstream.close(() => done()));
+    }
+    expect(containsKey("ordinary text", ["----"])).toBe(false);
   });
 });

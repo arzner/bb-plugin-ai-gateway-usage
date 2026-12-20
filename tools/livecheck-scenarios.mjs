@@ -125,7 +125,13 @@ const normalize = (text) => String(text).toLowerCase().replace(/[^a-z0-9]+/gu, "
 /** True when `text` contains a key verbatim or reformatted (case, separators). */
 export function containsKey(text, keys = Object.values(KEYS)) {
   const flat = normalize(text);
-  return keys.some((key) => key && (String(text).includes(key) || flat.includes(normalize(key))));
+  return keys.some((key) => {
+    if (!key) return false;
+    if (String(text).includes(key)) return true;
+    // A key of punctuation only normalizes to nothing: exact match only.
+    const normalized = normalize(key);
+    return normalized.length > 0 && flat.includes(normalized);
+  });
 }
 
 /**
