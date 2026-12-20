@@ -76,7 +76,22 @@ import {
   verifyKeyFileTarget,
 } from "./livecheck-scenarios.mjs";
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
+import { allowListed, bbServesApp, guardNetworkEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
+
+// Before any network call: NODE_USE_ENV_PROXY (it takes effect when Node
+// starts and would route global fetch() through HTTP_PROXY) and
+// remote-browser variables are refused; HTTP(S)_PROXY, ALL_PROXY and
+// NO_PROXY (any case) are removed, so neither this process nor the bb, CLI,
+// npm, or git it starts uses a proxy.
+const network = guardNetworkEnv();
+if (network.refused !== null) {
+  console.error(`[livecheck:bb] ${network.refused}`);
+  process.exit(1);
+}
+if (network.removed.length > 0) {
+  console.log(`[livecheck:bb] ignoring ${network.removed.join(", ")}: the live check talks to loopback servers directly`);
+}
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-usage";
@@ -261,14 +276,13 @@ let demoProjectCreated = false;
 /** Set once bb was kept and its marker written: nothing stops it any more. */
 let kept = false;
 
-/** Variables that could point bb or its providers at real accounts or config. */
-const ISOLATED_ENV = /^(BB_|CODEX_|CLAUDE_|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_|OMNIROUTE_|XDG_CONFIG_|XDG_DATA_|XDG_STATE_)/u;
-
+/**
+ * The environment of the throwaway bb and its CLI: no variable that could
+ * point them at real accounts or config (BB_*, provider variables, XDG_*)
+ * and no proxy variable, then pointed at the fake HOME.
+ */
 function testEnv() {
-  const env = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (!ISOLATED_ENV.test(key)) env[key] = value;
-  }
+  const env = passThroughEnv(process.env);
   env.BB_SERVER_URL = base;
   if (bb) {
     env.HOME = bb.home;
@@ -350,11 +364,15 @@ async function startBb() {
   for (let second = 0; second < 120; second += 1) {
     if (bb.exited !== null) throw new Error(`bb exited during start (${bb.exited})`);
     if (await portInUse(port)) {
+      // A direct GET / on its own port: never through a proxy, never
+      // following a redirect (refused), ready once bb serves its app page.
+      let ready = false;
       try {
-        // Own port only, and never follow a redirect elsewhere.
-        await fetch(`${base}/`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
-        return;
-      } catch {}
+        ready = await bbServesApp(base);
+      } catch (error) {
+        if (/redirect/u.test(String(error))) throw error;
+      }
+      if (ready) return;
     }
     await sleep(1000);
   }
@@ -616,12 +634,20 @@ async function checkRealGateway(keys, proxy) {
 async function createDemoProject() {
   const repo = join(work, "demo");
   mkdirSync(repo, { mode: 0o700 });
-  const git = (...args) =>
-    execFileSync("git", ["-c", "user.name=Live check", "-c", "user.email=livecheck@example.com", ...args], {
-      cwd: repo,
-      env: { ...testEnv(), GIT_CONFIG_NOSYSTEM: "1" },
-      stdio: "ignore",
-    });
+  // git gets the allow-listed environment only (no GIT_* or proxy variable
+  // of this machine), the fake HOME, no system config, and a neutral identity.
+  const identity = { name: "Live check", email: "livecheck@example.com" };
+  const gitEnv = {
+    ...allowListed(process.env),
+    HOME: bb.home,
+    XDG_CONFIG_HOME: join(bb.home, ".config"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: identity.name,
+    GIT_AUTHOR_EMAIL: identity.email,
+    GIT_COMMITTER_NAME: identity.name,
+    GIT_COMMITTER_EMAIL: identity.email,
+  };
+  const git = (...args) => execFileSync("git", args, { cwd: repo, env: gitEnv, stdio: "ignore" });
   git("init", "-q");
   writeFileSync(join(repo, "README.md"), "# Demo\n\nA tiny project for the live check.\n");
   git("add", "README.md");

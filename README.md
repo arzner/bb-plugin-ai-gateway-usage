@@ -22,8 +22,8 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
 
 | | |
 | --- | --- |
-| ![The Provider usage card with Codex, Claude Code, and Antigravity readings through AI Gateway](screenshots/provider-usage.png) | ![The Claude Code tab: subscription windows, Quota Share slices, and the key's 7d spend](screenshots/quota-shares.png) |
-| All accounts: subscription windows, key budgets, and weekly spend per provider | Claude Code: `Share 5h` / `Share 7d` pool slices and the `Key 7d` budget with its spend |
+| ![The Provider usage card, all accounts: Codex and Claude Code readings through AI Gateway, with Antigravity further down the list](screenshots/provider-usage.png) | ![The Claude Code tab: subscription windows, Quota Share slices, and the key's 7d spend](screenshots/quota-shares.png) |
+| All accounts: Codex and Claude Code subscription windows, key budgets, and weekly spend; the list scrolls on to Antigravity | Claude Code: `Share 5h` / `Share 7d` pool slices and the `Key 7d` budget with its spend |
 | ![A revoked Codex key and an Antigravity gateway error, shown as such and never as 0%](screenshots/failed-readings.png) | ![The plugin's settings with https://gateway.example.com and masked keys](screenshots/plugin-settings.png) |
 | A revoked key and a gateway error are reported as such, never as `0%` | Settings: gateway URL and masked secret virtual keys |
 

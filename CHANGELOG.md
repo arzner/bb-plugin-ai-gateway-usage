@@ -4,10 +4,12 @@ Each release notes the BB version it was verified against.
 
 ## 0.1.1 (bb 0.52.0)
 
-- Marketplace screenshots (`bbMarketplace.screenshots`, 1440x900): the Provider usage card with Codex, Claude Code, and Antigravity readings through the gateway, the Claude Code tab with Quota Share slices and the key's 7d spend, failed readings shown as such (never as `0%`), and the plugin's settings with masked keys.
+- Marketplace screenshots (`bbMarketplace.screenshots`, 1440x900): the Provider usage card with Codex and Claude Code readings through the gateway (the list scrolls on to Antigravity), the Claude Code tab with Quota Share slices and the key's 7d spend, failed readings shown as such (never as `0%`), and the plugin's settings with masked keys.
 - README hero and Screenshots section, and a 1280x640 GitHub social preview (`docs/social-preview.png`).
 - `npm run repo-images` captures all of them from the throwaway bb that `npm run livecheck:bb -- --keep` leaves running, never from any other bb: a `0600` marker with a random nonce identifies that bb, the bb CLI and headless Chrome reach it only through a loopback guard proxy that refuses redirects and other destinations, and every frame passes a text preflight for private values before and after capture (see [docs/RELEASE.md](docs/RELEASE.md)).
 - `npm run livecheck:bb -- --keep` keeps bb only when every check passed and bb still serves; otherwise bb is stopped and its directory removed.
+- `npm run livecheck:bb` refuses `NODE_USE_ENV_PROXY` and remote-browser variables, removes `HTTP(S)_PROXY`, `ALL_PROXY`, and `NO_PROXY` before any network call (also from what bb, its CLI, npm, and git get), probes bb's start with a direct request that never follows a redirect, and runs git for the demo project with an allow-listed environment.
+- Release evidence: this release changes no runtime code (`src/`, `server.ts`, `package.json` dependencies), so the real-gateway check is waived under the rule in [docs/RELEASE.md](docs/RELEASE.md); it was verified with unit tests, `npm run livecheck`, and `npm run livecheck:bb` against the test gateway.
 
 ## 0.1.0 (bb 0.52.0)
 

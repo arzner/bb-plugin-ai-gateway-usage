@@ -25,7 +25,9 @@ the latest release only.
 
    Before a release, also run `livecheck:bb` against a real gateway with
    dedicated test keys (see the README). Put only a sanitized summary into
-   the pull request: no URLs, host names or keys.
+   the pull request: no URLs, host names or keys. A release that changes no
+   runtime code (`src/`, `server.ts`, `package.json` dependencies) may waive
+   the real-gateway check; say so in the PR.
 4. CI must be green.
 
 ## Screenshots and repository images
@@ -45,7 +47,7 @@ npm run repo-images              # captures all six images from it
 
 | Image | What it shows |
 | --- | --- |
-| `screenshots/provider-usage.png` | The Provider usage card, all accounts: Codex, Claude Code, and Antigravity through `AI Gateway` |
+| `screenshots/provider-usage.png` | The Provider usage card, all accounts: Codex and Claude Code through `AI Gateway`, the list scrolling on to Antigravity |
 | `screenshots/quota-shares.png` | The Claude Code tab: subscription windows, Quota Share slices, and the key's 7d spend |
 | `screenshots/failed-readings.png` | A revoked Codex key and an Antigravity gateway error, shown as such and never as `0%` |
 | `screenshots/plugin-settings.png` | The plugin's settings with `https://gateway.example.com` and masked keys |

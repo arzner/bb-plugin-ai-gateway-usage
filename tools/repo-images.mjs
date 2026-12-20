@@ -4,7 +4,7 @@
  * THROWAWAY bb that `npm run livecheck:bb -- --keep` left running, never
  * from any other bb:
  *
- *   screenshots/provider-usage.png   the Provider usage card, all accounts: Codex, Claude Code, Antigravity through AI Gateway
+ *   screenshots/provider-usage.png   the Provider usage card, all accounts: Codex and Claude Code through AI Gateway, Antigravity further down
  *   screenshots/quota-shares.png     the Claude Code tab: subscription windows, Quota Share slices and the key's 7d spend
  *   screenshots/failed-readings.png  a revoked key and a gateway error shown as such, never as 0%
  *   screenshots/plugin-settings.png  the plugin's settings: https://gateway.example.com and masked keys
@@ -56,7 +56,8 @@ import { parseArgs } from "node:util";
 
 import { dataDirIdentity, holdsHost, holdsKeptProject, KEPT_MARKER, ownDirectory, readKeptMarker } from "./kept-bb.mjs";
 import { KEYS } from "./livecheck-scenarios.mjs";
-import { allowListed, checkBase, findPrivate, privateValues, proxyVariables, remoteBrowserVariables } from "./repo-images/checks.mjs";
+import { guardNetworkEnv } from "./livecheck-env.mjs";
+import { allowListed, checkBase, findPrivate, privateValues } from "./repo-images/checks.mjs";
 import { portInUse, run, stopChildren } from "./repo-images/children.mjs";
 import { startDemoGateway } from "./repo-images/demo-gateway.mjs";
 import { preflight, startGuardProxy } from "./repo-images/guard-proxy.mjs";
@@ -83,24 +84,17 @@ const { values } = parseArgs({
 
 const log = (line) => console.log(`[repo-images] ${line}`);
 
-// Playwright would drive a remote browser instead of our isolated local one.
-// Refused before anything else; removed as well, before Playwright is loaded.
-const remote = remoteBrowserVariables(process.env);
-for (const name of remote) delete process.env[name];
-if (remote.length > 0) {
-  console.error(`[repo-images] refusing to run with ${remote.join(", ")} set: Playwright would use a remote browser`);
+// Before anything else, and before Playwright is loaded: remote-browser
+// variables (Playwright would use a remote browser) and NODE_USE_ENV_PROXY
+// (it takes effect when Node starts, so removing it would not undo it) are
+// refused; other proxy variables are removed. Our own connections use
+// explicit direct agents anyway.
+const network = guardNetworkEnv();
+if (network.refused !== null) {
+  console.error(`[repo-images] ${network.refused}`);
   process.exit(1);
 }
-// NODE_USE_ENV_PROXY takes effect when Node starts, so removing it now would
-// not undo it: refused. Proxy variables are removed before any network call;
-// our own connections use explicit direct agents anyway.
-if (process.env.NODE_USE_ENV_PROXY !== undefined) {
-  console.error("[repo-images] refusing to run with NODE_USE_ENV_PROXY set: Node would send its requests through a proxy");
-  process.exit(1);
-}
-const proxied = proxyVariables(process.env);
-for (const name of proxied) delete process.env[name];
-if (proxied.length > 0) log(`ignoring ${proxied.join(", ")}: repo-images talks only to the local bb, directly`);
+if (network.removed.length > 0) log(`ignoring ${network.removed.join(", ")}: repo-images talks only to the local bb, directly`);
 const shown = (path) => (path.startsWith(ROOT + "/") ? path.slice(ROOT.length + 1) : path);
 
 // Everything the run starts; cleanup() ends all of it, on every exit path.

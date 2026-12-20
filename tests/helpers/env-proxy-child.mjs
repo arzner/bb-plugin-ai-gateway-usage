@@ -1,14 +1,17 @@
-// Child process for tests/repo-images.test.ts, started with
+// Child process for tests/repo-images.test.ts and tests/livecheck-env.test.ts, started with
 // NODE_USE_ENV_PROXY=1 and HTTP_PROXY pointing at a listener:
 //
 //   control <port>  a global fetch() to 127.0.0.1:<port> (goes to the env proxy)
 //   guard <port>    repo-images' own calls: preflight() and a request through
 //                   the guard proxy (must reach <port> directly)
+//   probe <port>    livecheck:bb's readiness probe, bbServesApp() (must reach
+//                   <port> directly)
 //
 // Prints one JSON line with what happened.
 
 import { Agent, request } from "node:http";
 
+import { bbServesApp } from "../../tools/livecheck-env.mjs";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.mjs";
 
 const [mode, rawPort] = process.argv.slice(2);
@@ -22,6 +25,8 @@ if (mode === "control") {
   } catch (error) {
     result.control = String(error);
   }
+} else if (mode === "probe") {
+  result.probe = await bbServesApp(`http://127.0.0.1:${port}`);
 } else {
   result.preflight = await preflight(`http://127.0.0.1:${port}`);
   const proxy = await startGuardProxy(port);
