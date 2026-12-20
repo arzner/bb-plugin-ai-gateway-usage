@@ -26,7 +26,34 @@ describe("live check recorder", () => {
     expect(sanitized.accountQuotas[0].provider).toBe("claude");
     expect(sanitized.accountQuotas[0].plan).toBe("max_5x");
     expect(sanitized.accountQuotas[0].quotas.weekly.usedPercentage).toBe(41);
-    expect(sanitized.accountQuotas[0].dashboard).toBe("https://gateway.example.com");
+    expect(sanitized.accountQuotas[0].dashboard).toMatch(/^redacted-\d+$/u);
+  });
+
+  it("keeps only allowlisted enum values and window names (review findings)", () => {
+    const sanitized = sanitizeRecording(
+      {
+        limits: [{ metric: "usd", window: "daily", scope: { type: "project", value: "acme-secret-project" } }],
+        pools: [{ ref: "pool-team-blue", weight: 50 }],
+        accountQuotas: [
+          {
+            provider: "agy",
+            reason: "upstream gw01.corp.internal unreachable",
+            quotas: {
+              "session (5h)": { usedPercentage: 1, resetAt: "2026-12-20T05:00:00.000Z" },
+              "claude-sonnet-4.5": { usedPercentage: 2 },
+              "build.corp.example": { usedPercentage: 3 },
+            },
+          },
+        ],
+      },
+      [],
+    );
+    const text = JSON.stringify(sanitized);
+    expect(text).not.toMatch(/acme|team-blue|gw01|corp/u);
+    expect(sanitized.limits[0].scope.type).toBe("project");
+    const quotas = sanitized.accountQuotas[0].quotas;
+    expect(Object.keys(quotas).slice(0, 2)).toEqual(["session (5h)", "claude-sonnet-4.5"]);
+    expect(quotas["session (5h)"].resetAt).toBe("2026-12-20T05:00:00.000Z");
   });
 
   it("refuses a recording that still contains a known key without a token prefix", () => {

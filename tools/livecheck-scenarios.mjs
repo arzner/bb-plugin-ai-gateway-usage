@@ -13,6 +13,7 @@ export const KEYS = {
   serverError: "sk-livecheck-server-error-0005",
   garbage: "sk-livecheck-garbage-0006",
   outOfRange: "sk-livecheck-out-of-range-0007",
+  inRange: "sk-livecheck-in-range-0008",
 };
 
 /** How the test gateway answers each key. */
@@ -30,17 +31,29 @@ export const ROUTES = {
   [KEYS.serverError]: { status: { http: 500 } },
   [KEYS.garbage]: { status: { raw: "<html>not json</html>" } },
   [KEYS.outOfRange]: { status: { fixture: "out-of-range-status.json" } },
+  [KEYS.inRange]: { status: { fixture: "in-range-status.json" } },
 };
 
+const AGY = { providerId: "acp-antigravity", gatewayProviderHint: "agy" };
+const CODEX = { providerId: "codex", gatewayProviderHint: "codex" };
+
 /**
- * Failure scenarios, served to extra targets that read their key from a 0600
- * key file. Each must surface as a non-ok state, never as a 0% reading.
+ * Extra targets that read their key from a 0600 key file. Each declares the
+ * provider its fixture is for, so a check fails only for the reason it names.
  */
-export const FAILURE_TARGETS = [
-  { id: "check-unauthorized", key: KEYS.unauthorized, status: "unauthenticated" },
-  { id: "check-server-error", key: KEYS.serverError, status: "error" },
-  { id: "check-garbage", key: KEYS.garbage, status: "error" },
-  { id: "check-out-of-range", key: KEYS.outOfRange, status: "error" },
+export const KEY_FILE_TARGETS = [
+  { id: "check-unauthorized", key: KEYS.unauthorized, ...CODEX, expect: { status: "unauthenticated" } },
+  { id: "check-server-error", key: KEYS.serverError, ...CODEX, expect: { status: "error", message: /HTTP 500/u } },
+  { id: "check-garbage", key: KEYS.garbage, ...CODEX, expect: { status: "error", message: /non-JSON/u } },
+  {
+    id: "check-out-of-range",
+    key: KEYS.outOfRange,
+    ...AGY,
+    expect: { status: "error", message: /unexpected .*payload/u },
+  },
+  // Same payload with a valid remaining share: proves the check above fails
+  // because of the out-of-range value and nothing else.
+  { id: "check-in-range", key: KEYS.inRange, ...AGY, expect: { status: "ok", usedPercent: 45 } },
 ];
 
 function window(result, predicate, what) {
@@ -77,17 +90,47 @@ export function verifyClaude(result) {
 export function verifyAntigravity(result) {
   assert.equal(result.usage.status, "ok");
   assert.equal(result.usage.planLabel, "Ultra · 7d $0.75");
-  assert.equal(result.usage.windows.length, 4);
+  const windows = result.usage.windows
+    .map((w) => `${w.kind}/${w.model}/${w.usedPercent}`)
+    .sort();
+  assert.deepEqual(windows, [
+    "five-hour/Claude/GPT/52",
+    "five-hour/Gemini/15",
+    "weekly/Claude/GPT/61",
+    "weekly/Gemini/28",
+  ]);
 }
 
-export function verifyFailure(result, expectedStatus, what) {
-  assert.equal(result.usage.status, expectedStatus, `${what}: expected ${expectedStatus}`);
-  assert.equal("windows" in result.usage, false, `${what}: a failed reading must not carry windows`);
+/** Check a key-file target against its `expect`. */
+export function verifyKeyFileTarget(result, target) {
+  const { expect } = target;
+  assert.equal(result.usage.status, expect.status, `${target.id}: expected ${expect.status}`);
+  if (expect.status === "ok") {
+    assert.deepEqual(
+      result.usage.windows.map((w) => w.usedPercent),
+      [expect.usedPercent],
+      `${target.id}: expected one window at ${expect.usedPercent}%`,
+    );
+    return;
+  }
+  assert.equal("windows" in result.usage, false, `${target.id}: a failed reading must not carry windows`);
+  if (expect.message) {
+    assert.match(result.usage.message ?? "", expect.message, `${target.id}: unexpected error message`);
+  }
 }
 
-/** Throw if any test key appears in the given text. */
-export function assertNoKeys(text, keys = Object.values(KEYS)) {
+/** Replace every given key in `text` so diagnostics never print one. */
+export function redactKeys(text, keys = Object.values(KEYS)) {
+  let out = String(text);
   for (const key of keys) {
-    assert.ok(!text.includes(key), "a key leaked into output or logs");
+    if (key) out = out.replaceAll(key, "<redacted key>");
+  }
+  return out;
+}
+
+/** Throw if any key appears in the given text. The message never contains it. */
+export function assertNoKeys(text, keys = Object.values(KEYS), where = "output or logs") {
+  for (const key of keys) {
+    if (key && text.includes(key)) throw new Error(`a key leaked into ${where}`);
   }
 }

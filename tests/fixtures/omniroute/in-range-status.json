@@ -1,0 +1,20 @@
+{
+  "apiKey": {
+    "id": "key-in-range",
+    "name": "in-range-livecheck"
+  },
+  "limits": [],
+  "accountQuotas": [
+    {
+      "provider": "agy",
+      "connectionId": "conn-in-range",
+      "plan": "Ultra",
+      "quotas": {
+        "gemini_session": {
+          "remainingPercentage": 55,
+          "resetAt": "${FUTURE_5H}"
+        }
+      }
+    }
+  ]
+}

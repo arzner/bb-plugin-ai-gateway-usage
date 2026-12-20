@@ -3,8 +3,9 @@
  * Live check on a throwaway bb: installs the plugin from this checkout into a
  * fresh bb on its own ports, data directory, and fake HOME, configures it
  * through bb's CLI, and reads every resource through bb's own
- * `provider-usage.v1` RPC. It never touches the bb you work in (port 38886)
- * and never reads the real ~/.config/bb or ~/.codex of this machine.
+ * `provider-usage.v1` RPC. It never touches the bb you work in (ports
+ * 38886/38887) and never reads this machine's real ~/.config/bb, ~/.codex,
+ * ~/.claude, or provider environment variables.
  *
  * Usage:
  *   node tools/livecheck-bb.mjs [options]
@@ -15,6 +16,7 @@
  *                        newest CHANGELOG.md entry)
  *   --bb-app <dir>       use this unpacked bb-app package instead of npm
  *   --keep               leave the throwaway bb running and keep its data
+ *                        (test gateway mode only)
  *
  * Real gateway mode (local only, never in CI):
  *   --gateway <url>      OmniRoute origin to check against instead of the test
@@ -23,54 +25,60 @@
  *                        OMNIROUTE_API_KEY (Codex), OMNIROUTE_CLAUDE_KEY
  *                        (Claude Code), GEMINI_API_KEY (Antigravity); any subset
  *   --record <dir>       save sanitized copies of the gateway's responses here
+ *                        (alias: --record-fixtures)
  *
- * Test gateway mode checks Codex, Claude Code, and Antigravity readings from
- * secret settings, failure scenarios from 0600 key files, and that no test key
- * reaches RPC output, plugin settings output, or logs. Real gateway mode puts
- * the keys into the fake HOME's local discovery files (so they never appear on
- * a command line), reads every resource, prints what bb receives, and checks
- * for key leaks.
+ * Test gateway mode checks Codex and Antigravity readings from secret
+ * settings, Claude Code from the fake HOME's standard discovery files, error
+ * and validation scenarios from 0600 key files, and that no key reaches RPC
+ * output, plugin settings, plugin logs, or any bb log. Real gateway mode puts
+ * the keys into the fake HOME's discovery files (never onto a command line),
+ * requires a successful reading for every key, and checks for leaks.
  *
  * Exit code 0: everything was checked and passed. 1: something failed or could
- * not be checked. bb and the test gateway need a real network stack (loopback
- * listeners), so run it outside a command sandbox if it cannot bind.
+ * not be checked. bb and the test gateway need real loopback listeners, so run
+ * it outside a command sandbox if it cannot bind.
  */
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { promisify } from "node:util";
 import {
   appendFileSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import net from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
+import { dirname, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { parseArgs, promisify } from "node:util";
 
 import {
   assertNoKeys,
-  FAILURE_TARGETS,
+  KEY_FILE_TARGETS,
   KEYS,
+  redactKeys,
   ROUTES,
   verifyAntigravity,
   verifyClaude,
   verifyCodex,
-  verifyFailure,
+  verifyKeyFileTarget,
 } from "./livecheck-scenarios.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-usage";
-/** The bb you work in. Nothing here may talk to it. */
-const LIVE_PORT = 38886;
+/** Server and host daemon ports of the bb you work in. Nothing here may touch them. */
+const LIVE_PORTS = new Set([38886, 38887]);
 
 const { values } = parseArgs({
   options: {
@@ -81,6 +89,7 @@ const { values } = parseArgs({
     gateway: { type: "string" },
     "keys-file": { type: "string" },
     record: { type: "string" },
+    "record-fixtures": { type: "string" },
   },
 });
 
@@ -88,15 +97,41 @@ const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1024 || port > 65534) {
   throw new Error(`invalid --port: ${values.port}`);
 }
-if ([port, port + 1].includes(LIVE_PORT)) {
-  throw new Error(`port ${LIVE_PORT} is the bb you work in; use another --port`);
+if (LIVE_PORTS.has(port) || LIVE_PORTS.has(port + 1)) {
+  throw new Error("ports 38886/38887 belong to the bb you work in; use another --port");
 }
 const realMode = values.gateway !== undefined;
 if (realMode !== (values["keys-file"] !== undefined)) {
   throw new Error("--gateway and --keys-file go together");
 }
-if (values.record && !realMode) {
+const recordOption = values.record ?? values["record-fixtures"];
+if (recordOption && !realMode) {
   throw new Error("--record needs --gateway and --keys-file");
+}
+if (values.keep && realMode) {
+  // The recording proxy the plugin talks to ends with this process; a kept bb
+  // would later send the keys to whatever process takes over that port.
+  throw new Error("--keep cannot be combined with --gateway");
+}
+const gatewayUrl = realMode ? checkGatewayUrl(values.gateway) : undefined;
+
+function isLoopback(hostname) {
+  const host = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127\./u.test(host);
+}
+
+/** Validate --gateway: http(s), no credentials, never a port of either bb on this machine. */
+function checkGatewayUrl(raw) {
+  const url = new URL(raw);
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("--gateway must be an http:// or https:// URL");
+  }
+  if (url.username || url.password) throw new Error("--gateway must not contain credentials");
+  const gatewayPort = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+  if (isLoopback(url.hostname) && (LIVE_PORTS.has(gatewayPort) || [port, port + 1].includes(gatewayPort))) {
+    throw new Error("--gateway must not point at a bb on this machine");
+  }
+  return url.origin;
 }
 
 const log = (...args) => console.log("[livecheck:bb]", ...args);
@@ -137,22 +172,47 @@ function findBbApp(version) {
   return pkg;
 }
 
-/** Parse a 0600 dotenv keys file without echoing its values. */
-function readKeysFile(file) {
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o7777 & ~0o600) !== 0) {
-    throw new Error(`${file} must be a regular file with mode 0600 or 0400`);
+/**
+ * Read a private file the way the plugin reads key files: no symlink and no
+ * group/world-writable directory (unless sticky) on the path, opened with
+ * O_NOFOLLOW, and type, owner, and mode checked on the open descriptor.
+ */
+function readPrivateFile(file) {
+  const absolute = resolve(file);
+  let current = sep;
+  for (const part of absolute.split(sep).filter(Boolean).slice(0, -1)) {
+    current = join(current, part);
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) throw new Error(`${file}: ${current} is a symlink`);
+    if ((stat.mode & 0o1000) === 0 && (stat.mode & 0o022) !== 0) {
+      throw new Error(`${file}: ${current} is group- or world-writable`);
+    }
   }
+  const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    const mode = stat.mode & 0o7777;
+    if (!stat.isFile() || stat.uid !== process.getuid() || (mode !== 0o600 && mode !== 0o400)) {
+      throw new Error(`${file} must be a regular file owned by you with mode 0600 or 0400`);
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Parse the keys file without echoing its values. */
+function readKeysFile(file) {
   const keys = {};
-  for (const line of readFileSync(file, "utf8").split(/\r?\n/u)) {
+  for (const line of readPrivateFile(file).split(/\r?\n/u)) {
+    if (line.trimStart().startsWith("#")) continue;
     const match = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/u.exec(line);
-    if (!match || line.trimStart().startsWith("#")) continue;
-    keys[match[1]] = match[2].replace(/^(["'])(.*)\1$/u, "$2");
+    if (match) keys[match[1]] = match[2].replace(/^(["'])(.*)\1$/u, "$2");
   }
   const known = {
-    codex: keys.OMNIROUTE_API_KEY,
-    claude: keys.OMNIROUTE_CLAUDE_KEY,
-    antigravity: keys.GEMINI_API_KEY,
+    codex: keys.OMNIROUTE_API_KEY || undefined,
+    claude: keys.OMNIROUTE_CLAUDE_KEY || undefined,
+    antigravity: keys.GEMINI_API_KEY || undefined,
   };
   if (!Object.values(known).some(Boolean)) {
     throw new Error(`${file} has none of OMNIROUTE_API_KEY, OMNIROUTE_CLAUDE_KEY, GEMINI_API_KEY`);
@@ -167,16 +227,25 @@ function readKeysFile(file) {
 const base = `http://127.0.0.1:${port}`;
 let bb = null;
 let work = null;
+/** Every key this run may handle; redacted from all diagnostics. */
+let keysInUse = Object.values(KEYS);
+
+/** Variables that could point bb or its providers at real accounts or config. */
+const ISOLATED_ENV = /^(BB_|CODEX_|CLAUDE_|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_|OMNIROUTE_|XDG_CONFIG_|XDG_DATA_|XDG_STATE_)/u;
 
 function testEnv() {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (!key.startsWith("BB_")) env[key] = value;
+    if (!ISOLATED_ENV.test(key)) env[key] = value;
   }
   env.BB_SERVER_URL = base;
   if (bb) {
     env.HOME = bb.home;
     env.XDG_CONFIG_HOME = join(bb.home, ".config");
+    env.XDG_DATA_HOME = join(bb.home, ".local", "share");
+    env.XDG_STATE_HOME = join(bb.home, ".local", "state");
+    env.CODEX_HOME = join(bb.home, ".codex");
+    env.CLAUDE_CONFIG_DIR = join(bb.home, ".claude");
     env.BB_DATA_DIR = bb.dataDir;
     env.BB_HOST_DAEMON_PORT = String(port + 1);
   }
@@ -199,17 +268,22 @@ async function bbCli(args) {
 }
 const bbJson = async (args) => JSON.parse(await bbCli([...args, "--json"]));
 
-async function answers(url) {
-  try {
-    await fetch(url, { signal: AbortSignal.timeout(2000) });
-    return true;
-  } catch {
-    return false;
-  }
+/** True when something accepts TCP connections on 127.0.0.1:<p>. No HTTP is sent. */
+function portInUse(p) {
+  return new Promise((done) => {
+    const socket = net.connect({ host: "127.0.0.1", port: p });
+    const finish = (inUse) => {
+      socket.destroy();
+      done(inUse);
+    };
+    socket.setTimeout(1000, () => finish(false));
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
 }
 
 async function startBb() {
-  if ((await answers(`${base}/`)) || (await answers(`http://127.0.0.1:${port + 1}/`))) {
+  if ((await portInUse(port)) || (await portInUse(port + 1))) {
     throw new Error(`port ${port} or ${port + 1} is in use (a bb left over from an earlier run?); stop it or pass another --port`);
   }
   const app = findBbApp(bbVersion);
@@ -235,6 +309,7 @@ async function startBb() {
     ],
     { stdio: ["ignore", logFile, logFile], detached: true, env: testEnv() },
   );
+  closeSync(logFile);
   bb.pid = child.pid;
   child.on("exit", (code) => {
     bb.exited = code ?? "signal";
@@ -242,11 +317,14 @@ async function startBb() {
   child.unref();
   log(`bb ${bbVersion} starting on ${base} (data in ${dataDir})`);
   for (let second = 0; second < 120; second += 1) {
-    if (bb.exited !== null) {
-      const tail = readFileSync(logPath, "utf8").split("\n").slice(-15).join("\n");
-      throw new Error(`bb exited during start (${bb.exited}):\n${tail}`);
+    if (bb.exited !== null) throw new Error(`bb exited during start (${bb.exited})`);
+    if (await portInUse(port)) {
+      try {
+        // Own port only, and never follow a redirect elsewhere.
+        await fetch(`${base}/`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
+        return;
+      } catch {}
     }
-    if (await answers(`${base}/`)) return;
     await sleep(1000);
   }
   throw new Error(`bb did not answer on ${base} within 120s`);
@@ -261,29 +339,37 @@ function alive(pid) {
   }
 }
 
-let stopped = false;
-async function stopBb() {
-  if (!bb || stopped) return;
-  stopped = true;
-  try {
-    execFileSync(process.execPath, [join(bb.app, "dist", "bb-app.js"), "stop", "--data-dir", bb.dataDir], {
-      stdio: "ignore",
-      timeout: 60_000,
-      env: testEnv(),
-    });
-  } catch {}
-  for (const signal of ["SIGTERM", "SIGKILL"]) {
-    if (!alive(bb.pid)) break;
+let shutdownPromise = null;
+/**
+ * Stop bb and delete the run's files. Idempotent: every exit path, including
+ * signals, awaits the same promise. The fake HOME (which may hold keys) is
+ * always deleted; the data directory stays only if bb could not be stopped.
+ */
+function shutdown() {
+  shutdownPromise ??= (async () => {
+    if (!bb) return;
     try {
-      process.kill(-bb.pid, signal);
+      execFileSync(process.execPath, [join(bb.app, "dist", "bb-app.js"), "stop", "--data-dir", bb.dataDir], {
+        stdio: "ignore",
+        timeout: 60_000,
+        env: testEnv(),
+      });
     } catch {}
-    for (let i = 0; i < 20 && alive(bb.pid); i += 1) await sleep(500);
-  }
-  if (alive(bb.pid)) {
-    log(`bb (pid ${bb.pid}) did not stop; its data stays in ${work}`);
-  } else {
-    rmSync(work, { recursive: true, force: true });
-  }
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      if (!alive(bb.pid)) break;
+      try {
+        process.kill(-bb.pid, signal);
+      } catch {}
+      for (let i = 0; i < 20 && alive(bb.pid); i += 1) await sleep(500);
+    }
+    rmSync(bb.home, { recursive: true, force: true });
+    if (alive(bb.pid)) {
+      log(`bb (pid ${bb.pid}) did not stop; its data stays in ${work}`);
+    } else {
+      rmSync(work, { recursive: true, force: true });
+    }
+  })();
+  return shutdownPromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,22 +407,40 @@ const outputs = [];
 async function readAll() {
   const listed = await rpc("provider-usage.v1.listResources", {});
   outputs.push(JSON.stringify(listed));
-  const results = new Map();
+  const results = [];
   for (const resource of listed.resources) {
     const result = await rpc("provider-usage.v1.getResource", { resourceId: resource.id, refresh: true });
     outputs.push(JSON.stringify(result));
-    results.set(resource.id, { resource, result });
+    results.push({ resource, result, logicalId: resource.id.split("~")[0] });
   }
   return { listed, results };
 }
 
-async function leakSources() {
-  return [
-    ...outputs,
-    await bbCli(["plugin", "config", PLUGIN_ID, "--json"]),
-    await bbCli(["plugin", "logs", PLUGIN_ID]),
-    readFileSync(bb.logPath, "utf8"),
-  ].join("\n");
+/** Every log bb wrote during the run: server, host daemon, plugins, launcher. */
+function bbLogFiles() {
+  const files = [bb.logPath];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile() && (/\.log(\.\d+)?$/u.test(entry.name) || path.includes(`${sep}logs${sep}`))) {
+        files.push(path);
+      }
+    }
+  };
+  walk(bb.dataDir);
+  return files;
+}
+
+async function checkNoLeaks(keys) {
+  assertNoKeys(outputs.join("\n"), keys, "RPC output");
+  assertNoKeys(await bbCli(["plugin", "config", PLUGIN_ID, "--json"]), keys, "plugin settings output");
+  assertNoKeys(await bbCli(["plugin", "logs", PLUGIN_ID]), keys, "plugin logs");
+  const files = bbLogFiles();
+  for (const file of files) {
+    assertNoKeys(readFileSync(file, "utf8"), keys, `bb log ${file.slice(work.length + 1)}`);
+  }
+  return files.length;
 }
 
 function describe(result) {
@@ -358,144 +462,167 @@ function summary(lines) {
   }
 }
 
-async function checkTestGateway() {
-  const gateway = await startMockOmniRoute({ routes: ROUTES });
+/** Run one verification; on failure, name the resource and what bb returned. */
+function check(lines, label, result, verify) {
+  assert.ok(result, `${label}: no such resource`);
   try {
-    const keyDir = join(bb.home, ".config", "bb", "livecheck");
-    const extraTargets = FAILURE_TARGETS.map((target) => {
-      const keyFile = join(keyDir, `${target.id}.key`);
-      writePrivate(keyFile, `${target.key}\n`);
-      return {
-        id: target.id,
-        adapter: "omniroute",
-        providerId: "codex",
-        label: `Live check: ${target.id}`,
-        baseUrl: gateway.baseUrl,
-        keyFile,
-      };
-    });
+    verify(result);
+  } catch (error) {
+    throw new Error(`${label} (${describe(result)}): ${error instanceof Error ? error.message : error}`);
+  }
+  lines.push(`${label}: ${describe(result)}`);
+}
 
-    const set = (key, value) => bbCli(["plugin", "config", PLUGIN_ID, "set", key, value]);
-    await set("omnirouteBaseUrl", `${gateway.baseUrl}/v1`);
-    await set("omnirouteCodexKey", KEYS.codex);
-    await set("omnirouteClaudeKey", KEYS.claude);
-    await set("omnirouteAntigravityKey", KEYS.antigravity);
-    await set("extraTargetsJson", JSON.stringify(extraTargets));
-    await waitForRunning();
+async function checkTestGateway(gateway) {
+  const keyDir = join(bb.home, ".config", "bb", "livecheck");
+  const extraTargets = KEY_FILE_TARGETS.map((target) => {
+    const keyFile = join(keyDir, `${target.id}.key`);
+    writePrivate(keyFile, `${target.key}\n`);
+    return {
+      id: target.id,
+      adapter: "omniroute",
+      providerId: target.providerId,
+      gatewayProviderHint: target.gatewayProviderHint,
+      label: `Live check: ${target.id}`,
+      baseUrl: gateway.baseUrl,
+      keyFile,
+    };
+  });
 
-    const sources = await bbJson(["plugin", "rpc", "list", "--method", "provider-usage.v1.listResources"]);
-    assert.ok(JSON.stringify(sources).includes(PLUGIN_ID), "bb does not list the plugin as a provider-usage source");
+  const set = (key, value) => bbCli(["plugin", "config", PLUGIN_ID, "set", key, value]);
+  await set("omnirouteBaseUrl", `${gateway.baseUrl}/v1`);
+  await set("omnirouteCodexKey", KEYS.codex);
+  await set("omnirouteAntigravityKey", KEYS.antigravity);
+  // Claude Code has no secret setting: its key comes only from local discovery.
+  await set("extraTargetsJson", JSON.stringify(extraTargets));
+  await waitForRunning();
 
-    const before = gateway.requests.length;
-    const listed = await rpc("provider-usage.v1.listResources", {});
-    assert.equal(gateway.requests.length, before, "listResources must not contact the gateway");
-    assert.equal(listed.label, "AI Gateway");
-    const ids = listed.resources.map((resource) => resource.id.split("~")[0]);
-    assert.deepEqual(ids, [
+  const settings = await bbJson(["plugin", "config", PLUGIN_ID]);
+  assert.deepEqual(settings.values?.omnirouteClaudeKey, { set: false }, "the Claude key must not come from settings");
+
+  const sources = await bbJson(["plugin", "rpc", "list", "--method", "provider-usage.v1.listResources"]);
+  assert.ok(JSON.stringify(sources).includes(PLUGIN_ID), "bb does not list the plugin as a provider-usage source");
+
+  const before = gateway.requests.length;
+  const listed = await rpc("provider-usage.v1.listResources", {});
+  assert.equal(gateway.requests.length, before, "listResources must not contact the gateway");
+  assert.equal(listed.label, "AI Gateway");
+  assert.deepEqual(
+    listed.resources.map((resource) => resource.id.split("~")[0]),
+    [
       "omniroute:codex",
       "omniroute:claude-code",
       "omniroute:acp-antigravity",
-      ...FAILURE_TARGETS.map((target) => target.id),
-    ]);
+      ...KEY_FILE_TARGETS.map((target) => target.id),
+    ],
+  );
 
-    const { results } = await readAll();
-    const byLogicalId = new Map(
-      [...results.values()].map(({ resource, result }) => [resource.id.split("~")[0], result]),
-    );
-    const lines = [];
-    const check = (id, verify) => {
-      const result = byLogicalId.get(id);
-      try {
-        verify(result);
-      } catch (error) {
-        throw new Error(`${id} (${describe(result)}): ${error instanceof Error ? error.message : error}`);
-      }
-      lines.push(`${id}: ${describe(result)}`);
-    };
-    check("omniroute:codex", verifyCodex);
-    check("omniroute:claude-code", verifyClaude);
-    check("omniroute:acp-antigravity", verifyAntigravity);
-    for (const target of FAILURE_TARGETS) {
-      check(target.id, (result) => verifyFailure(result, target.status, target.id));
-    }
-
-    assertNoKeys(await leakSources());
-    lines.push(`no test key in RPC output, plugin settings, plugin logs, or the bb log (${gateway.requests.length} gateway requests)`);
-    summary(lines);
-  } finally {
-    await gateway.close();
+  const { results } = await readAll();
+  const byId = new Map(results.map(({ logicalId, result }) => [logicalId, result]));
+  const lines = [];
+  check(lines, "omniroute:codex (secret setting)", byId.get("omniroute:codex"), verifyCodex);
+  check(lines, "omniroute:claude-code (local discovery)", byId.get("omniroute:claude-code"), verifyClaude);
+  check(lines, "omniroute:acp-antigravity (secret setting)", byId.get("omniroute:acp-antigravity"), verifyAntigravity);
+  for (const target of KEY_FILE_TARGETS) {
+    check(lines, `${target.id} (key file)`, byId.get(target.id), (result) => verifyKeyFileTarget(result, target));
   }
+
+  const logFiles = await checkNoLeaks(Object.values(KEYS));
+  lines.push(
+    `no test key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${gateway.requests.length} gateway requests)`,
+  );
+  summary(lines);
 }
 
-async function checkRealGateway() {
-  const keys = readKeysFile(values["keys-file"]);
-  const secrets = Object.values(keys).filter(Boolean);
-  const recordDir = values.record ? resolve(values.record) : undefined;
-  // The plugin talks to a local proxy that forwards to the real gateway, so
-  // responses can be recorded without the plugin knowing.
-  const proxy = await startMockOmniRoute({ upstream: values.gateway, recordDir, secrets });
-  try {
-    // Keys go into the fake HOME's discovery files, never onto a command line.
-    const env = [`OMNIROUTE_BASE_URL=${proxy.baseUrl}`];
-    if (keys.codex) env.push(`OMNIROUTE_API_KEY=${keys.codex}`);
-    if (keys.antigravity) env.push(`GEMINI_API_KEY=${keys.antigravity}`);
-    writePrivate(join(bb.home, ".config", "bb", "omniroute-runtime.env"), env.join("\n") + "\n");
-    if (keys.claude) {
-      writePrivate(join(bb.home, ".config", "bb", "omniroute-claude.key"), `${keys.claude}\n`);
-    }
-    await bbCli(["plugin", "reload", PLUGIN_ID]);
-    await waitForRunning();
+const PROVIDER_IDS = { codex: "codex", claude: "claude-code", antigravity: "acp-antigravity" };
 
-    const { listed, results } = await readAll();
-    const expected = ["codex", "claude", "antigravity"].filter((name) => keys[name]).length;
-    assert.equal(listed.resources.length, expected, "every key in --keys-file must become a resource");
-    const lines = [...results.values()].map(
-      ({ resource, result }) => `${resource.providerId}: ${describe(result)}`,
+async function checkRealGateway(keys, proxy, recordDir) {
+  const secrets = Object.values(keys).filter(Boolean);
+  await waitForRunning();
+
+  const { results } = await readAll();
+  const expected = Object.keys(PROVIDER_IDS).filter((name) => keys[name]).map((name) => PROVIDER_IDS[name]);
+  assert.deepEqual(
+    results.map(({ resource }) => resource.providerId).sort(),
+    [...expected].sort(),
+    "every key in --keys-file must become exactly one resource of its provider",
+  );
+  const lines = [];
+  for (const { resource, result } of results) {
+    check(lines, resource.providerId, result, (r) =>
+      assert.equal(r.usage.status, "ok", "a dedicated test key must read usage successfully"),
     );
-    assertNoKeys(await leakSources(), secrets);
-    lines.push(`no key in RPC output, plugin settings, plugin logs, or the bb log (${proxy.requests.length} gateway requests)`);
-    if (recordDir) {
-      const refused = proxy.recorded.filter((entry) => entry.startsWith("refused"));
-      lines.push(`recorded ${proxy.recorded.length - refused.length} sanitized response(s) into ${recordDir}`);
-      if (refused.length > 0) throw new Error(`recorder ${refused[0]}`);
-    }
-    summary(lines);
-  } finally {
-    await proxy.close();
   }
+  const logFiles = await checkNoLeaks(secrets);
+  lines.push(`no key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${proxy.requests.length} gateway requests)`);
+  if (recordDir) {
+    if (proxy.recordErrors.length > 0) throw new Error(`recording failed: ${proxy.recordErrors[0]}`);
+    const statusRecordings = new Set(proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.key));
+    assert.equal(statusRecordings.size, secrets.length, "every key must have a recorded /v1/me/status response");
+    lines.push(`recorded ${proxy.recorded.length} sanitized response(s) into ${recordDir}`);
+  }
+  summary(lines);
 }
 
 // ---------------------------------------------------------------------------
 
+let exiting = false;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, () => {
-    stopBb().finally(() => process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGTERM" ? 15 : 1)));
+    if (exiting) return;
+    exiting = true;
+    shutdown().finally(() => process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGTERM" ? 15 : 1)));
   });
 }
 
 let failed = false;
+let gateway = null;
 try {
   for (const file of ["server.js", "server.meta.json"]) {
     if (!existsSync(join(ROOT, "dist", file))) throw new Error(`dist/${file} is missing; run npm run build first`);
   }
+  let keys;
+  let recordDir;
+  if (realMode) {
+    keys = readKeysFile(values["keys-file"]);
+    keysInUse = Object.values(keys).filter(Boolean);
+    recordDir = recordOption ? resolve(recordOption) : undefined;
+    // The plugin talks to a local proxy that forwards to the real gateway, so
+    // responses can be recorded without the plugin knowing.
+    gateway = await startMockOmniRoute({ upstream: gatewayUrl, recordDir, secrets: keysInUse });
+  } else {
+    gateway = await startMockOmniRoute({ routes: ROUTES });
+  }
   await startBb();
+
+  // Keys for local discovery go into the fake HOME before the plugin starts,
+  // never onto a command line.
+  const env = [`OMNIROUTE_BASE_URL=${gateway.baseUrl}`];
+  if (realMode && keys.codex) env.push(`OMNIROUTE_API_KEY=${keys.codex}`);
+  if (realMode && keys.antigravity) env.push(`GEMINI_API_KEY=${keys.antigravity}`);
+  writePrivate(join(bb.home, ".config", "bb", "omniroute-runtime.env"), env.join("\n") + "\n");
+  const claudeKey = realMode ? keys.claude : KEYS.claude;
+  if (claudeKey) writePrivate(join(bb.home, ".config", "bb", "omniroute-claude.key"), `${claudeKey}\n`);
+
   await bbCli(["plugin", "install", ROOT, "--yes"]);
   assert.ok(await pluginEntry(), "the plugin is not installed in the test bb");
   log("plugin installed from", ROOT);
-  if (realMode) await checkRealGateway();
-  else await checkTestGateway();
+  if (realMode) await checkRealGateway(keys, gateway, recordDir);
+  else await checkTestGateway(gateway);
   log("OK");
 } catch (error) {
   failed = true;
-  console.error("[livecheck:bb] FAILED:", error instanceof Error ? error.message : error);
+  const message = error instanceof Error ? error.message : String(error);
+  console.error("[livecheck:bb] FAILED:", redactKeys(message, keysInUse));
   if (bb && existsSync(bb.logPath)) {
-    console.error(readFileSync(bb.logPath, "utf8").split("\n").slice(-10).join("\n"));
+    console.error(redactKeys(readFileSync(bb.logPath, "utf8").split("\n").slice(-10).join("\n"), keysInUse));
   }
 } finally {
-  if (values.keep && bb) {
+  if (values.keep && bb && !exiting) {
     log(`bb is still running on ${base}; stop it with: node ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
   } else {
-    await stopBb();
+    await shutdown();
   }
+  await gateway?.close();
 }
-process.exit(failed ? 1 : 0);
+if (!exiting) process.exit(failed ? 1 : 0);
