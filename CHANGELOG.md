@@ -4,7 +4,7 @@ Each release notes the BB version it was verified against.
 
 ## Unreleased
 
-- Repository on the same standard as the other bb plugins of this owner: `THIRD_PARTY_NOTICES.md` for the bundled `zod`, with a CI check (`scripts/bundle-inventory.mjs`) that every bundled package is listed; the live check docs in `docs/LIVECHECK.md`; CI runs the throwaway-bb live check as its own `livecheck` job (`npm run livecheck:bb -- --out <dir>` writes `report.md`), keeps a pull request comment with its report, and releases only after `check` and `livecheck` passed.
+- Repository on the same standard as the other bb plugins of this owner: `THIRD_PARTY_NOTICES.md` for the bundled `zod`, with a CI check (`scripts/bundle-inventory.mjs`, which attributes code to the package after the last path segment that is exactly `node_modules`; regression tests in `tests/bundle-inventory.test.ts`) that every bundled package is listed; the live check docs in `docs/LIVECHECK.md`; CI runs the throwaway-bb live check as its own `livecheck` job (`npm run livecheck:bb -- --out <dir>` writes `report.md`), keeps a pull request comment with its report, and releases only after `check` and `livecheck` passed.
 
 ## 0.1.2 (bb 0.52.0)
 
