@@ -74,6 +74,8 @@ When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server u
 
 Each provider uses only its own gateway URL: `OMNIROUTE_BASE_URL` (shared by all providers), its provider-specific variable (`OPENAI_BASE_URL` or `config.toml` `base_url` for Codex, `ANTHROPIC_BASE_URL` for Claude Code, `GOOGLE_GEMINI_BASE_URL` for Antigravity), or the explicit `omnirouteBaseUrl` setting. A key is never sent to another provider's URL, and one key (from a secret setting, auto-discovery, or a `keyFile`) is never sent to two gateway origins.
 
+Every directory on the path must not be group- or world-writable (unless it has the sticky bit, like `/tmp`). Under umask `002` (common with per-user private groups), tools may create `~/.codex` or `~/.config/bb` as `0775`; discovery then refuses to read and logs the exact `chmod go-w …` command to run.
+
 Secret files with any mode other than `0600` or `0400` (such as `0644` or `0700`), group/world-writable `config.toml`, symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
 
 ## Architecture & Specification

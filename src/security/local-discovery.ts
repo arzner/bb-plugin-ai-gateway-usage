@@ -158,7 +158,7 @@ function checkFileMode(
     return {
       ok: false,
       reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are not allowed (expected 0600 or 0400)`,
+      message: `Refusing to read ${filePath}: permissions ${octal} are not allowed (expected 0600 or 0400). Fix with: chmod 600 '${filePath}'`,
     };
   }
   if (!requireStrictPermissions && rejectGroupWorldWritable && (mode & 0o022) !== 0) {
@@ -166,7 +166,7 @@ function checkFileMode(
     return {
       ok: false,
       reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are group- or world-writable`,
+      message: `Refusing to read ${filePath}: permissions ${octal} are group- or world-writable. Fix with: chmod go-w '${filePath}'`,
     };
   }
   return { ok: true };
@@ -255,7 +255,10 @@ function inspectPathSegmentsForSymlinks(
         return {
           ok: false,
           reason: "permissive_mode",
-          message: `Refusing to read through group- or world-writable directory without sticky bit (${octal}): ${current}`,
+          message:
+            `Refusing to read through group- or world-writable directory without sticky bit (${octal}): ${current}. ` +
+            "Other users who can write there could swap the files read from it. If the directory's group is yours alone " +
+            `(for example a private group with umask 002), remove group and other write access: chmod go-w '${current}'`,
         };
       }
 

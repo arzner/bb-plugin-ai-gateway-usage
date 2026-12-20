@@ -2095,3 +2095,34 @@ describe("final review round 5: explicitly selected unbound Codex provider", () 
     expect(resolved.targets.some((t) => t.id === "omniroute:codex")).toBe(false);
   });
 });
+
+describe("actionable permission warnings", () => {
+  it("names the directory and the chmod fix for a group-writable ~/.codex", () => {
+    const homeDir = makeTempDir("fake-home-umask-");
+    fs.chmodSync(homeDir, 0o700);
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(codexDir);
+    fs.chmodSync(codexDir, 0o775);
+    fs.writeFileSync(path.join(codexDir, "config.toml"), 'model_provider = "omniroute"\n', {
+      mode: 0o600,
+    });
+
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    const warning = discovered.warnings.find((w) => w.includes("0775"));
+    expect(warning).toContain(codexDir);
+    expect(warning).toContain(`chmod go-w '${codexDir}'`);
+  });
+
+  it("suggests chmod 600 for a key file with a permissive mode", () => {
+    const dir = makeTempDir();
+    fs.chmodSync(dir, 0o700);
+    const file = path.join(dir, "key");
+    fs.writeFileSync(file, "sk-x\n");
+    fs.chmodSync(file, 0o644);
+    const read = readRestrictedLocalFile(file);
+    expect(read.ok).toBe(false);
+    if (!read.ok) {
+      expect(read.message).toContain(`chmod 600 '${file}'`);
+    }
+  });
+});
