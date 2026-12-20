@@ -43,8 +43,8 @@ interface HostOptions {
 }
 
 /** A fake home with the given bb and Claude Code files. */
-function makeHost(options: HostOptions): string {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-home-claude-"));
+function makeHost(options: HostOptions, prefix = "fake-home-claude-"): string {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(homeDir);
   const bbDir = path.join(homeDir, ".config", "bb");
   fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -295,6 +295,36 @@ describe("Claude Code gateway URL from settings.json", () => {
     const commented = makeHost({ claudeKey: "sk-claude", claudeSettings: { apiKeyHelper: command, env } });
     fs.writeFileSync(path.join(commented, ".config", "bb", "omniroute-claude.key"), "sk-claude\n#old\n");
     expect(discoverLocalOmniRoute({ homeDir: commented }).claudeKeyUrl.baseUrl).toBeUndefined();
+  });
+
+  it("does not trust paths or scripts the shell would read differently", () => {
+    const env = { ANTHROPIC_BASE_URL: GW };
+    const bound = (host: HostOptions, prefix?: string) =>
+      discoverLocalOmniRoute({ homeDir: makeHost({ claudeKey: "sk-claude", ...host }, prefix) })
+        .claudeKeyUrl.baseUrl === GW;
+    // A glob in the helper path.
+    expect(
+      bound({
+        claudeSettings: { apiKeyHelper: "~/.local/libexec/claude-ke[y]", env },
+        helperScript: HELPER_READING_KEY_FILE,
+      }),
+    ).toBe(false);
+    // A home directory with glob characters.
+    expect(
+      bound({ claudeSettings: { apiKeyHelper: "cat $HOME/.config/bb/omniroute-claude.key", env } }, "account[1]-"),
+    ).toBe(false);
+    const helper = { apiKeyHelper: "~/.local/libexec/claude-key", env };
+    // A carriage return would become part of the file name.
+    expect(
+      bound({ claudeSettings: helper, helperScript: '#!/bin/sh\ncat "$HOME/.config/bb/omniroute-claude.key"\r\n' }),
+    ).toBe(false);
+    // A non-breaking space is not a shell blank.
+    expect(
+      bound({ claudeSettings: helper, helperScript: "#!/bin/sh\ncat ~/.config/bb/omniroute-claude.key\u00A0\n" }),
+    ).toBe(false);
+    expect(
+      bound({ claudeSettings: { apiKeyHelper: "\u00A0cat ~/.config/bb/omniroute-claude.key", env } }),
+    ).toBe(false);
   });
 
   it("never gives the settings.json URL to another Claude key", () => {

@@ -1065,6 +1065,19 @@ const SHELL_KEY_PATHS = (homeDir: string): string[] => {
   ];
 };
 
+/** Only the blanks a shell itself ignores: spaces and tabs. */
+function stripShellBlanks(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/gu, "");
+}
+
+/**
+ * Printable ASCII and tabs only: anything else (a carriage return, a
+ * non-breaking space) could make the shell read a different file name.
+ */
+const PLAIN_SHELL_TEXT = /^[\x20-\x7E\t]*$/u;
+/** Paths a shell takes literally: no globbing, expansion, or quoting characters. */
+const SHELL_LITERAL_PATH = /^[A-Za-z0-9._/~-]+$/u;
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
@@ -1084,7 +1097,7 @@ function isKeyFileReaderCommand(command: string, homeDir: string): boolean {
     `^(?:exec[ \\t]+)?(?:${bin}cat[ \\t]+${keyPath}|${bin}tr[ \\t]+-d[ \\t]+${newlines}[ \\t]*<[ \\t]*${keyPath})$`,
     "u",
   );
-  return reader.test(command.replace(/^[ \t]+|[ \t]+$/gu, ""));
+  return reader.test(stripShellBlanks(command));
 }
 
 const SHEBANG = /^#!(?:\/bin\/(?:ba)?sh|\/usr\/bin\/env[ \t]+(?:ba)?sh)$/u;
@@ -1109,18 +1122,16 @@ const SILENT_SET_LINES = new Set([
  * command (see `isKeyFileReaderCommand`). Nothing is executed.
  */
 function isKeyFileReaderScript(content: string, homeDir: string): boolean {
-  const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
-  // Lines only: a carriage return or any other control character elsewhere
-  // could hide or split a command.
-  if (lines.some((line) => /[\u0000-\u0008\u000B-\u001F\u007F]/u.test(line.replace(/\t/gu, " ")))) {
+  const lines = content.split("\n");
+  if (!lines.every((line) => PLAIN_SHELL_TEXT.test(line))) {
     return false;
   }
-  if (!SHEBANG.test((lines[0] ?? "").trim())) {
+  if (!SHEBANG.test(stripShellBlanks(lines[0] ?? ""))) {
     return false;
   }
   let readers = 0;
   for (const raw of lines.slice(1)) {
-    const line = raw.trim();
+    const line = stripShellBlanks(raw);
     if (line.length === 0 || line.startsWith("#")) {
       continue;
     }
@@ -1165,9 +1176,13 @@ function resolveClaudeKeyBinding(
   if (settings.inlineKeys.length > 0) {
     return settings.inlineKeys.every((key) => key === claudeKey) ? "bound" : "other_key";
   }
-  const helper = settings.apiKeyHelper?.trim();
+  const helper = stripShellBlanks(settings.apiKeyHelper ?? "");
   if (
     !helper ||
+    !PLAIN_SHELL_TEXT.test(helper) ||
+    // The home directory is part of every recognized key path; with shell
+    // characters in it the shell could resolve another file.
+    !SHELL_LITERAL_PATH.test(homeDir) ||
     // The helper prints the file as it is: only a file holding exactly the
     // key (plus a line break) prints the key the plugin read from it.
     !claudeKeyFileIsBare ||
@@ -1179,7 +1194,8 @@ function resolveClaudeKeyBinding(
     return "bound";
   }
   if (
-    !/^(?:\/|~\/)[^\s'"`$;&|<>()\\]+$/u.test(helper) ||
+    !/^(?:\/|~\/)/u.test(helper) ||
+    !SHELL_LITERAL_PATH.test(helper) ||
     hasRelativeTraversalSegments(helper)
   ) {
     return "unknown";
