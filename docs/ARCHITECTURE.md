@@ -230,6 +230,7 @@ export interface GatewayUsageAdapter {
 - A per-key budget with `limit: 0`, nothing used, and no `exceeded` flag has no defined percentage and is dropped before window labels are derived; `exceeded: true` (or any use) on a zero limit shows 100%.
 - An incomplete spend is truncated to whole cents on its shortest decimal form (`1.229999995` -> `≥$1.22`); sums beyond the safe cent range are a broken reading.
 - A quota entry whose `remainingPercentage` is outside `0..100` is a broken reading: the payload is rejected and the resource reports an error instead of a made-up percentage.
+- Never show a gateway-provided plan value that contains or looks like a key: values longer than 40 characters, with characters outside letters, digits, space, `.`, `_`, `+`, `-`, starting with `sk-`, with a token longer than 24 characters or a 12+ character mixed letter/digit token, or containing the target's key (verbatim, or after normalizing case and separators) or an 8+ character fragment of it are dropped, and `planLabel` falls back to the spend alone. As a backstop, a reading in which any string (plan, window or model labels, limit scope tags) still contains the key is replaced by an error that withholds it.
 - If `accountQuotas` is omitted (because `self:account-quota` is not yet granted on the key) **and** `limits[]` is empty, return a clear informational window or message guiding the operator to grant `self:account-quota` (or configure a key budget), while still surfacing the 7-day spend in `planLabel`.
 
 ---

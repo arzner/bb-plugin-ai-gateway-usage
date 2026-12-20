@@ -2,6 +2,10 @@
 
 Each release notes the BB version it was verified against.
 
+## Unreleased
+
+- Never show a gateway-provided plan that contains or looks like a key (verbatim or reformatted, a fragment of it, `sk-…`, or a long random token): the badge falls back to the 7d spend. Any reading whose text would still carry the key is withheld with an error (#10).
+
 ## 0.1.1 (bb 0.52.0)
 
 - Marketplace screenshots (`bbMarketplace.screenshots`, 1440x900): the Provider usage card with Codex and Claude Code readings through the gateway (the list scrolls on to Antigravity), the Claude Code tab with Quota Share slices and the key's 7d spend, failed readings shown as such (never as `0%`), and the plugin's settings with masked keys.

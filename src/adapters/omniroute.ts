@@ -157,17 +157,99 @@ function titleCaseToken(token: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
+/** Lowercase letters and digits only, so `sk-Abc_1` and `Sk Abc 1` compare equal. */
+export function normalizeForKeyMatch(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/gu, "");
+}
+
+/** Normalized key fragments shorter than this are too generic to match on. */
+const MIN_NORMALIZED_KEY_MATCH = 6;
+
+/**
+ * True when `text` contains one of the keys verbatim or after normalizing
+ * case and separators (the plan formatter title-cases and re-joins tokens).
+ */
+export function textContainsKey(
+  text: string,
+  keys: readonly string[],
+): boolean {
+  const normalizedText = normalizeForKeyMatch(text);
+  return keys.some((key) => {
+    if (key.length === 0) {
+      return false;
+    }
+    if (text.includes(key)) {
+      return true;
+    }
+    const normalizedKey = normalizeForKeyMatch(key);
+    return (
+      normalizedKey.length >= MIN_NORMALIZED_KEY_MATCH &&
+      normalizedText.includes(normalizedKey)
+    );
+  });
+}
+
+const PLAN_MAX_LENGTH = 40;
+const PLAN_ALLOWED = /^[A-Za-z0-9 ._+-]+$/u;
+const PLAN_MAX_TOKEN_LENGTH = 24;
+const PLAN_MIXED_TOKEN_LENGTH = 12;
+/** A plan fragment this long that occurs inside a key is treated as a leak. */
+const PLAN_MIN_KEY_FRAGMENT = 8;
+
+/**
+ * True when a gateway-provided plan value is safe to show: short, plain
+ * characters, not token-like (`sk-…`, long or long mixed letter/digit
+ * fragments), and neither containing nor contained in one of the keys.
+ */
+function isDisplayablePlan(plan: string, keys: readonly string[]): boolean {
+  if (plan.length > PLAN_MAX_LENGTH || !PLAN_ALLOWED.test(plan)) {
+    return false;
+  }
+  if (/^sk[-_.]/iu.test(plan)) {
+    return false;
+  }
+  for (const token of plan.split(/[ ._+-]+/u)) {
+    if (token.length > PLAN_MAX_TOKEN_LENGTH) {
+      return false;
+    }
+    if (
+      token.length >= PLAN_MIXED_TOKEN_LENGTH &&
+      /[a-z]/iu.test(token) &&
+      /\d/u.test(token)
+    ) {
+      return false;
+    }
+  }
+  if (textContainsKey(plan, keys)) {
+    return false;
+  }
+  const normalizedPlan = normalizeForKeyMatch(plan);
+  return !(
+    normalizedPlan.length >= PLAN_MIN_KEY_FRAGMENT &&
+    keys.some((key) => normalizeForKeyMatch(key).includes(normalizedPlan))
+  );
+}
+
+/**
+ * Format the gateway's plan value for the badge. Values that contain or look
+ * like a key are dropped (`null`), so the label falls back to the spend only.
+ */
 export function formatPlanName(
   rawPlan: OmniRoutePlanValue | undefined,
+  keys: readonly string[] = [],
 ): string | null {
   if (rawPlan === null || rawPlan === undefined || typeof rawPlan === "boolean") {
     return null;
   }
   if (typeof rawPlan === "number") {
-    return Number.isFinite(rawPlan) ? String(rawPlan) : null;
+    if (!Number.isFinite(rawPlan)) {
+      return null;
+    }
+    const text = String(rawPlan);
+    return isDisplayablePlan(text, keys) ? text : null;
   }
   const trimmed = rawPlan.trim();
-  if (trimmed.length === 0) {
+  if (trimmed.length === 0 || !isDisplayablePlan(trimmed, keys)) {
     return null;
   }
 
@@ -243,8 +325,9 @@ export function formatWeeklySpend(spend: WeeklySpend): string {
 export function formatPlanLabel(
   rawPlan: OmniRoutePlanValue | undefined,
   weeklySpend: WeeklySpend | null,
+  keys: readonly string[] = [],
 ): string | null {
-  const plan = formatPlanName(rawPlan);
+  const plan = formatPlanName(rawPlan, keys);
   const spend =
     weeklySpend !== null
       ? `7d ${formatWeeklySpend(weeklySpend)}`
@@ -1721,6 +1804,29 @@ function errorResult(
   };
 }
 
+function collectStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      collectStrings(item, out);
+    }
+  } else if (value !== null && typeof value === "object") {
+    for (const item of Object.values(value)) {
+      collectStrings(item, out);
+    }
+  }
+}
+
+function resultContainsKey(
+  result: GatewayUsageResult,
+  keys: readonly string[],
+): boolean {
+  const strings: string[] = [];
+  collectStrings(result, strings);
+  return strings.some((text) => textContainsKey(text, keys));
+}
+
 function resolveObservedAt(
   primaryAccount: OmniRouteAccountQuota | null,
   completedNowMs: number,
@@ -1755,7 +1861,15 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     options: GatewayCollectOptions,
   ): Promise<GatewayUsageResult> {
     try {
-      return await this.collectReading(target, options);
+      const result = await this.collectReading(target, options);
+      // Backstop: no gateway-provided text (plan, window or model labels,
+      // scope tags) may carry the key into the card, not even reformatted.
+      if (resultContainsKey(result, [target.apiKey])) {
+        return errorResult(
+          "OmniRoute echoed the virtual key in its response; the reading is withheld.",
+        );
+      }
+      return result;
     } catch (error) {
       if (error instanceof InvalidReadingError) {
         return errorResult(
@@ -1853,7 +1967,9 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
             (account) => canonicalizeProvider(account.provider) === expectedProvider,
           ).length ?? 0);
     const weeklySpend = extractWeeklySpend(status);
-    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend);
+    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend, [
+      target.apiKey,
+    ]);
 
     let quotaEnrichment: QuotaEnrichmentResult = { kind: "disabled" };
     if (expectedProvider === "claude" || expectedProvider === "codex") {
