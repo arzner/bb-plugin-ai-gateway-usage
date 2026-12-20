@@ -460,6 +460,41 @@ describe("recording and replay through the plugin in the fake host", () => {
     await replaysSame(routes, { claude: KEYS.claude }, "claude-code");
   });
 
+  it("records any 2xx response, and refuses an invalid one", async () => {
+    const valid = {
+      [KEYS.claude]: {
+        status: { fixture: "claude-status.json", code: 203 },
+        quota: { claude: { body: { pools: [] }, code: 203 } },
+      },
+    };
+    const { proxy } = await record(valid, { claude: KEYS.claude });
+    expect(proxy.recordErrors).toEqual([]);
+    expect([...proxy.recordings.keys()].sort()).toEqual(["claude-claude-quota.json", "claude-status.json"]);
+    const invalid = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body: { pools: null }, code: 203 } } },
+    };
+    const refused = await record(invalid, { claude: KEYS.claude });
+    expect(refused.proxy.recordErrors).toHaveLength(1);
+  });
+
+  it.each([
+    ["slots that differ only in spaces", ["A", " A"]],
+    ["slots with surrounding spaces", [" East ", "west"]],
+  ])("replays %s the same", async (_name, slotValues) => {
+    const quota = loadFixture("claude-quota.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    const account = quota.pools[0].accounts[0];
+    quota.pools[0].accounts = slotValues.map((slot, i) => ({
+      ...JSON.parse(JSON.stringify(account)),
+      slot,
+      connectionId: `conn-${i}`,
+    }));
+    const routes = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body: quota } } },
+    };
+    const { original, replayed } = await replaysSame(routes, { claude: KEYS.claude }, "claude-code");
+    expect(replayed["claude-code"].usage.windows).toHaveLength(original["claude-code"].usage.windows.length);
+  });
+
   it("records a key shared by two providers once", async () => {
     const shared = KEYS.codex;
     // Fixed timestamps: both providers read the same response.

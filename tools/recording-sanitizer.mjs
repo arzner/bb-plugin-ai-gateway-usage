@@ -258,7 +258,8 @@ export const QUOTA_SCHEMA = obj(
           obj({
             connectionId: alias("conn"),
             provider: listed(PROVIDERS),
-            slot: alias("slot"),
+            // The adapter uses a slot as it is, untrimmed.
+            slot: { kind: "alias", prefix: "slot", exact: true },
             label: alias("account"),
             modelWindows: obj({ windows: arr(MODEL_WINDOW) }),
             dimensions: arr(DIMENSION),
@@ -330,9 +331,9 @@ function implicitSlotCount(value) {
 }
 
 /**
- * A new alias table for one run. `alias(raw, prefix)` gives every distinct
- * value one alias: strings are compared trimmed (as the adapter does), an
- * empty string stays empty. String aliases look like `pool-x1`, numbers count
+ * A new alias table for one run. `alias(raw, prefix, exact)` gives every
+ * distinct value one alias: strings are compared trimmed (as the adapter
+ * does), or as they are with `exact` (slots); an empty string stays empty. String aliases look like `pool-x1`, numbers count
  * up from 9001. `reserve(response)` is called for every response before it is
  * sanitized: a candidate alias is skipped when any value of the run equals it
  * or contains it (or, for a number, one of the adapter's implicit slots does),
@@ -368,10 +369,10 @@ export function createAliasTable() {
       for (const n of raw.numbers) numbers.add(n);
       slots = Math.max(slots, count);
     },
-    alias(raw, prefix) {
-      if (typeof raw === "string" && raw.trim() === "") return "";
-      const value = typeof raw === "string" ? raw.trim() : raw;
-      const id = `${typeof value}:${JSON.stringify(value)}`;
+    alias(raw, prefix, exact = false) {
+      if (typeof raw === "string" && (exact ? raw : raw.trim()) === "") return "";
+      const value = typeof raw === "string" && !exact ? raw.trim() : raw;
+      const id = `${exact ? "exact" : "trimmed"}:${typeof value}:${JSON.stringify(value)}`;
       if (!table.has(id)) {
         let alias;
         if (typeof value === "number") {
@@ -446,7 +447,7 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
         return spec.set.values.has(canonical) ? canonical : refuse(path, "unlisted value");
       }
       case "alias":
-        return typeof node === "string" || typeof node === "number" ? aliases.alias(node, spec.prefix) : DROP;
+        return typeof node === "string" || typeof node === "number" ? aliases.alias(node, spec.prefix, spec.exact) : DROP;
       case "plan": {
         if (typeof node === "string") {
           const canonical = PLANS.canonical(node);

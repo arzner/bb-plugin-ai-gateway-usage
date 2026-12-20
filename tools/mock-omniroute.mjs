@@ -71,7 +71,7 @@ function respond(res, reply) {
   const value =
     typeof reply.body === "function" ? reply.body() : reply.body !== undefined ? reply.body : loadFixture(reply.fixture);
   const body = JSON.stringify(value);
-  res.writeHead(200, { "content-type": "application/json" });
+  res.writeHead(reply.code ?? 200, { "content-type": "application/json" });
   res.end(body);
 }
 
@@ -249,8 +249,10 @@ export function startMockOmniRoute({
       }
       res.writeHead(upstreamRes.status, { "content-type": upstreamRes.contentType ?? "application/json" });
       res.end(upstreamRes.body);
-      if (url === "/v1/me/status" && upstreamRes.status === 200) served.add(key);
-      if (recordNames && upstreamRes.status === 200 && recordingSchema(url)) record(key, url, upstreamRes.body);
+      // Any 2xx counts as success, as in the adapter.
+      const ok = upstreamRes.status >= 200 && upstreamRes.status < 300;
+      if (url === "/v1/me/status" && ok) served.add(key);
+      if (recordNames && ok && recordingSchema(url)) record(key, url, upstreamRes.body);
       return;
     }
 
