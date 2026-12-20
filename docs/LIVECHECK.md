@@ -32,10 +32,13 @@ The `livecheck` job runs `npm run livecheck:bb -- --out livecheck-report`
 after `check` passed and uploads the report. `--out <dir>` writes
 `report.md` (passed or failed, with the summary lines; keys redacted; a
 failure's message stays in the CI log, since it may name local paths). A
-failed report is written first and replaced only by the final one, so a run
-that stops early, also on invalid options, never leaves an earlier report;
-the file is written atomically (new `0600` file, then a rename), never
-through an existing file or symlink.
+failed report is written first, before any other check (`--out` is read
+from the raw arguments, and must be given once), and replaced only by the
+final one, so a run that stops early, also on invalid options or a refused
+proxy variable, never leaves an earlier report. Every existing component of
+the `--out` path must be a real directory (no symlinks); missing ones are
+created `0700`. The file is written atomically (new `0600` file, then a
+rename), never through an existing file or symlink.
 For pull requests from this repository, `livecheck-comment` keeps one
 comment with that report up to date; it never checks out or runs the pull
 request's code. The release job needs both `check` and `livecheck`.
