@@ -65,6 +65,11 @@ export interface DiscoveredOmniRouteConfig {
 export interface LocalDiscoveryOptions {
   homeDir?: string;
   expectedUid?: number;
+  /**
+   * Claude Code's configuration directory. Defaults to `$CLAUDE_CONFIG_DIR`
+   * when `homeDir` is not overridden, otherwise to `<homeDir>/.claude`.
+   */
+  claudeConfigDir?: string;
 }
 
 /**
@@ -965,6 +970,125 @@ function finalizeProviderUrlState(
   return { baseUrl: undefined, tainted: false };
 }
 
+/** File name of the discovered Claude Code key under `~/.config/bb/`. */
+const CLAUDE_KEY_FILE_NAME = "omniroute-claude.key";
+
+export interface ParsedClaudeSettings {
+  /** `env.ANTHROPIC_BASE_URL`, untrimmed. */
+  baseUrl?: string;
+  /** Inline keys Claude Code sends (`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`). */
+  inlineKeys: string[];
+  /** `apiKeyHelper`, the command whose output Claude Code sends as its key. */
+  apiKeyHelper?: string;
+  invalid: boolean;
+}
+
+/**
+ * Parse the parts of Claude Code's `settings.json` that decide which gateway
+ * and key it uses. Strict JSON; a wrong type for any of these fields makes the
+ * whole file invalid (fail closed).
+ */
+export function parseClaudeSettings(content: string): ParsedClaudeSettings {
+  const invalid: ParsedClaudeSettings = { inlineKeys: [], invalid: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content.replace(/^\uFEFF/u, ""));
+  } catch {
+    return invalid;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return invalid;
+  }
+  const settings = parsed as Record<string, unknown>;
+  const result: ParsedClaudeSettings = { inlineKeys: [], invalid: false };
+  if (Object.hasOwn(settings, "apiKeyHelper")) {
+    if (typeof settings.apiKeyHelper !== "string") {
+      return invalid;
+    }
+    result.apiKeyHelper = settings.apiKeyHelper;
+  }
+  if (!Object.hasOwn(settings, "env")) {
+    return result;
+  }
+  const env = settings.env;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    return invalid;
+  }
+  const envRecord = env as Record<string, unknown>;
+  for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+    if (!Object.hasOwn(envRecord, name)) {
+      continue;
+    }
+    const value = envRecord[name];
+    if (typeof value !== "string") {
+      return invalid;
+    }
+    if (name === "ANTHROPIC_BASE_URL") {
+      result.baseUrl = value;
+    } else if (value.trim().length > 0) {
+      result.inlineKeys.push(value.trim());
+    }
+  }
+  return result;
+}
+
+/** How Claude Code's settings relate to the discovered Claude key. */
+type ClaudeKeyBinding = "bound" | "other_key" | "unknown";
+
+/**
+ * Decide whether Claude Code sends the discovered key:
+ * - inline keys in `settings.json`: bound only when they all equal it;
+ *   any other inline key means Claude Code uses another key;
+ * - otherwise `apiKeyHelper`: bound when the command, or the script it names
+ *   (a single absolute or `~/` path, read with the same file checks), reads
+ *   `~/.config/bb/omniroute-claude.key`;
+ * - anything else cannot be verified.
+ */
+function resolveClaudeKeyBinding(
+  settings: ParsedClaudeSettings,
+  claudeKey: string | undefined,
+  homeDir: string,
+  expectedUid: number | undefined,
+): ClaudeKeyBinding {
+  if (settings.inlineKeys.length > 0) {
+    return claudeKey !== undefined &&
+      settings.inlineKeys.every((key) => key === claudeKey)
+      ? "bound"
+      : "other_key";
+  }
+  const helper = nonEmptyString(settings.apiKeyHelper);
+  if (helper === undefined) {
+    return "unknown";
+  }
+  if (helper.includes(CLAUDE_KEY_FILE_NAME)) {
+    return "bound";
+  }
+  if (!/^(?:\/|~\/)[^\s'"`$;&|<>()\\]+$/u.test(helper)) {
+    return "unknown";
+  }
+  const script = readRestrictedLocalFile(expandHomePath(helper, homeDir), {
+    requireStrictPermissions: false,
+    rejectGroupWorldWritable: true,
+    expectedUid,
+  });
+  return script.ok && script.content.includes(`.config/bb/${CLAUDE_KEY_FILE_NAME}`)
+    ? "bound"
+    : "unknown";
+}
+
+function resolveClaudeConfigDir(options: LocalDiscoveryOptions, homeDir: string): string | null {
+  if (options.claudeConfigDir !== undefined) {
+    return path.isAbsolute(options.claudeConfigDir) ? options.claudeConfigDir : null;
+  }
+  if (options.homeDir === undefined) {
+    const fromEnv = nonEmptyString(process.env.CLAUDE_CONFIG_DIR);
+    if (fromEnv !== undefined) {
+      return path.isAbsolute(fromEnv) ? fromEnv : null;
+    }
+  }
+  return path.join(homeDir, ".claude");
+}
+
 /** Environment variable that holds the discovered Codex OmniRoute key. */
 const CODEX_KEY_ENV_VAR = "OMNIROUTE_API_KEY";
 
@@ -974,6 +1098,8 @@ const CODEX_KEY_ENV_VAR = "OMNIROUTE_API_KEY";
  * - `~/.config/bb/omniroute-claude.key` (0600 strict)
  * - `~/.codex/config.toml` (non-secret active `base_url`, used for the Codex key only when the
  *   active provider's `env_key` is `OMNIROUTE_API_KEY`; symlink, UID, and non-group/world-writable checked)
+ * - `~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json` (`env.ANTHROPIC_BASE_URL`,
+ *   used for the Claude key only when the settings show Claude Code sends that key; same checks)
  */
 
 export function discoverLocalOmniRoute(
@@ -1057,6 +1183,50 @@ export function discoverLocalOmniRoute(
     warnings.push(codexConfig.message);
   }
 
+  // Claude Code may get its gateway from settings.json instead of the runtime env.
+  let claudeSettings: ParsedClaudeSettings = { inlineKeys: [], invalid: false };
+  let claudeSettingsInvalid = false;
+  const claudeConfigDir = resolveClaudeConfigDir(options, homeDir);
+  if (claudeConfigDir === null) {
+    claudeSettingsInvalid = true;
+    warnings.push(
+      "Ignored CLAUDE_CONFIG_DIR: it must be an absolute path. The Claude Code gateway URL is not discovered from settings.json.",
+    );
+  } else {
+    const claudeSettingsFile = readRestrictedLocalFile(
+      path.join(claudeConfigDir, "settings.json"),
+      { requireStrictPermissions: false, rejectGroupWorldWritable: true, expectedUid },
+    );
+    if (claudeSettingsFile.ok) {
+      claudeSettings = parseClaudeSettings(claudeSettingsFile.content);
+      if (claudeSettings.invalid) {
+        claudeSettingsInvalid = true;
+        warnings.push("Ignored invalid Claude Code settings.json.");
+      }
+    } else if (claudeSettingsFile.reason !== "missing") {
+      claudeSettingsInvalid = true;
+      warnings.push(claudeSettingsFile.message);
+    }
+  }
+  const claudeSettingsUrl = claudeSettingsInvalid ? undefined : claudeSettings.baseUrl;
+  const claudeBinding: ClaudeKeyBinding =
+    claudeSettingsInvalid
+      ? "unknown"
+      : resolveClaudeKeyBinding(claudeSettings, claudeKey, homeDir, expectedUid);
+  if (claudeKey !== undefined && claudeBinding === "other_key") {
+    warnings.push(
+      "Claude Code settings.json sends a different key than ~/.config/bb/omniroute-claude.key, so the discovered Claude key is not used.",
+    );
+  } else if (
+    claudeKey !== undefined &&
+    nonEmptyString(claudeSettingsUrl) !== undefined &&
+    claudeBinding === "unknown"
+  ) {
+    warnings.push(
+      "Did not use ANTHROPIC_BASE_URL from Claude Code settings.json: its apiKeyHelper or inline key does not show that Claude Code sends ~/.config/bb/omniroute-claude.key.",
+    );
+  }
+
   // Fail closed across all auto-discovered keys when omniroute-runtime.env exists
   // on disk but failed integrity/permission checks: we cannot know which gateway
   // origins it declared, so no discovered key may fall back to another file or URL.
@@ -1080,10 +1250,23 @@ export function discoverLocalOmniRoute(
     envVars.OMNIROUTE_BASE_URL,
     envVars.GOOGLE_GEMINI_BASE_URL,
   ]);
-  const directClaude = resolveCandidateUrls([
+  // A settings.json URL serves the discovered Claude key only when the settings
+  // show Claude Code sends that key. An unverified one still takes part in the
+  // conflict check, so a differing runtime env URL is never trusted blindly.
+  const directClaudeBase = resolveCandidateUrls([
     envVars.OMNIROUTE_BASE_URL,
     envVars.ANTHROPIC_BASE_URL,
+    claudeSettingsUrl,
   ]);
+  const directClaude: CandidateUrlResolution = {
+    baseUrl:
+      claudeBinding === "bound" || nonEmptyString(claudeSettingsUrl) === undefined
+        ? directClaudeBase.baseUrl
+        : resolveCandidateUrls([envVars.OMNIROUTE_BASE_URL, envVars.ANTHROPIC_BASE_URL])
+            .baseUrl,
+    conflict: directClaudeBase.conflict,
+    invalid: directClaudeBase.invalid || claudeSettingsInvalid,
+  };
   // A config.toml URL serves the discovered Codex key only when the active
   // provider declares that Codex sends exactly this key (`env_key`). Otherwise
   // the URL belongs to another key or gateway and must not receive it.
@@ -1118,8 +1301,10 @@ export function discoverLocalOmniRoute(
     envVars.ANTHROPIC_BASE_URL,
     envVars.OPENAI_BASE_URL,
     codexToml.baseUrl,
+    claudeSettingsUrl,
   ]);
-  const anyInvalid = hostAll.invalid || codexConfigInvalid || codexToml.invalid;
+  const anyInvalid =
+    hostAll.invalid || codexConfigInvalid || codexToml.invalid || claudeSettingsInvalid;
   const hostUrlsAmbiguous = hostAll.conflict || anyInvalid;
   // Only the explicitly shared OMNIROUTE_BASE_URL may serve targets that are not
   // tied to one provider; a provider-specific URL is never shared.
@@ -1141,7 +1326,10 @@ export function discoverLocalOmniRoute(
       codex: codexKeyUnbound
         ? { baseUrl: undefined, tainted: true, reason: "conflict" }
         : finalizeProviderUrlState(directCodex, codexBlocked),
-      claude: finalizeProviderUrlState(directClaude),
+      claude:
+        claudeBinding === "other_key"
+          ? { baseUrl: undefined, tainted: true, reason: "conflict" }
+          : finalizeProviderUrlState(directClaude),
       antigravity: finalizeProviderUrlState(directAntigravity),
     },
     codexKey,
