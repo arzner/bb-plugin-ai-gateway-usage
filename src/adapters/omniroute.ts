@@ -162,71 +162,134 @@ export function normalizeForKeyMatch(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/gu, "");
 }
 
-/** Normalized key fragments shorter than this are too generic to match on. */
-const MIN_NORMALIZED_KEY_MATCH = 6;
+function keyTokens(value: string): string[] {
+  return value
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u)
+    .filter((token) => token.length > 0);
+}
+
+/** Normalized keys at least this long also match inside joined text. */
+const MIN_NORMALIZED_KEY_MATCH = 12;
 
 /**
- * True when `text` contains one of the keys verbatim or after normalizing
- * case and separators (the plan formatter title-cases and re-joins tokens).
+ * True when `text` carries one of the keys, also reformatted (case and
+ * separators changed, as the plan formatter does):
+ * - the key's tokens appear as whole consecutive tokens of the text
+ *   (`sk-A1b` in `Sk A1b · 7d`), so a short key never matches inside a word
+ *   (`wee` in `weekly`);
+ * - the whole text equals the key after normalizing;
+ * - a key of 12+ normalized characters also matches inside joined text.
  */
 export function textContainsKey(
   text: string,
   keys: readonly string[],
 ): boolean {
-  const normalizedText = normalizeForKeyMatch(text);
+  const textTokens = keyTokens(text);
+  const normalizedText = textTokens.join("");
   return keys.some((key) => {
-    if (key.length === 0) {
-      return false;
+    const tokens = keyTokens(key);
+    if (tokens.length === 0) {
+      return key.length > 0 && text.includes(key);
     }
-    if (text.includes(key)) {
+    const normalizedKey = tokens.join("");
+    if (normalizedText === normalizedKey) {
       return true;
     }
-    const normalizedKey = normalizeForKeyMatch(key);
-    return (
+    if (
       normalizedKey.length >= MIN_NORMALIZED_KEY_MATCH &&
       normalizedText.includes(normalizedKey)
-    );
+    ) {
+      return true;
+    }
+    for (let start = 0; start + tokens.length <= textTokens.length; start += 1) {
+      if (tokens.every((token, offset) => textTokens[start + offset] === token)) {
+        return true;
+      }
+    }
+    return false;
   });
+}
+
+/**
+ * True when a gateway response carries one of the keys in any object key or
+ * string value. Account plans are skipped: `formatPlanName` drops them on its
+ * own and the reading falls back to the spend label.
+ */
+function gatewayDataContainsKey(
+  value: unknown,
+  keys: readonly string[],
+  skipPlan = false,
+): boolean {
+  if (typeof value === "string") {
+    return textContainsKey(value, keys);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => gatewayDataContainsKey(item, keys, skipPlan));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(
+      ([name, item]) =>
+        textContainsKey(name, keys) ||
+        (!(skipPlan && name === "plan") &&
+          gatewayDataContainsKey(item, keys, name === "accountQuotas" || skipPlan)),
+    );
+  }
+  return false;
 }
 
 const PLAN_MAX_LENGTH = 40;
 const PLAN_ALLOWED = /^[A-Za-z0-9 ._+-]+$/u;
 const PLAN_MAX_TOKEN_LENGTH = 24;
 const PLAN_MIXED_TOKEN_LENGTH = 12;
-/** A plan fragment this long that occurs inside a key is treated as a leak. */
-const PLAN_MIN_KEY_FRAGMENT = 8;
+/** A run of this many normalized key characters inside a plan is a leak. */
+const PLAN_KEY_FRAGMENT = 8;
+
+function isTokenLike(plan: string): boolean {
+  if (/^sk[-_.]/iu.test(plan)) {
+    return true;
+  }
+  return plan.split(/[ ._+-]+/u).some(
+    (token) =>
+      token.length > PLAN_MAX_TOKEN_LENGTH ||
+      (token.length >= PLAN_MIXED_TOKEN_LENGTH &&
+        /[a-z]/iu.test(token) &&
+        /\d/u.test(token)),
+  );
+}
+
+function containsKeyFragment(plan: string, keys: readonly string[]): boolean {
+  const normalizedPlan = normalizeForKeyMatch(plan);
+  return keys.some((key) => {
+    const normalizedKey = normalizeForKeyMatch(key);
+    for (let i = 0; i + PLAN_KEY_FRAGMENT <= normalizedKey.length; i += 1) {
+      if (normalizedPlan.includes(normalizedKey.slice(i, i + PLAN_KEY_FRAGMENT))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
 
 /**
  * True when a gateway-provided plan value is safe to show: short, plain
  * characters, not token-like (`sk-…`, long or long mixed letter/digit
- * fragments), and neither containing nor contained in one of the keys.
+ * fragments), and carrying no key or 8+ character run of one. Both the raw
+ * value and the name left after removing known prefixes are checked.
  */
-function isDisplayablePlan(plan: string, keys: readonly string[]): boolean {
-  if (plan.length > PLAN_MAX_LENGTH || !PLAN_ALLOWED.test(plan)) {
+function isDisplayablePlan(
+  raw: string,
+  cleaned: string,
+  keys: readonly string[],
+): boolean {
+  if (raw.length > PLAN_MAX_LENGTH || !PLAN_ALLOWED.test(raw)) {
     return false;
   }
-  if (/^sk[-_.]/iu.test(plan)) {
-    return false;
-  }
-  for (const token of plan.split(/[ ._+-]+/u)) {
-    if (token.length > PLAN_MAX_TOKEN_LENGTH) {
-      return false;
-    }
-    if (
-      token.length >= PLAN_MIXED_TOKEN_LENGTH &&
-      /[a-z]/iu.test(token) &&
-      /\d/u.test(token)
-    ) {
-      return false;
-    }
-  }
-  if (textContainsKey(plan, keys)) {
-    return false;
-  }
-  const normalizedPlan = normalizeForKeyMatch(plan);
-  return !(
-    normalizedPlan.length >= PLAN_MIN_KEY_FRAGMENT &&
-    keys.some((key) => normalizeForKeyMatch(key).includes(normalizedPlan))
+  return [raw, cleaned].every(
+    (value) =>
+      !isTokenLike(value) &&
+      !textContainsKey(value, keys) &&
+      !containsKeyFragment(value, keys),
   );
 }
 
@@ -246,10 +309,10 @@ export function formatPlanName(
       return null;
     }
     const text = String(rawPlan);
-    return isDisplayablePlan(text, keys) ? text : null;
+    return isDisplayablePlan(text, text, keys) ? text : null;
   }
   const trimmed = rawPlan.trim();
-  if (trimmed.length === 0 || !isDisplayablePlan(trimmed, keys)) {
+  if (trimmed.length === 0) {
     return null;
   }
 
@@ -258,6 +321,9 @@ export function formatPlanName(
     /^(?:claude|anthropic|codex|openai|agy|antigravity)[_-]+/iu,
     "",
   );
+  if (!isDisplayablePlan(trimmed, cleaned, keys)) {
+    return null;
+  }
   const parts = cleaned
     .split(/[_\-\s]+/u)
     .map((part) => titleCaseToken(part))
@@ -1804,28 +1870,8 @@ function errorResult(
   };
 }
 
-function collectStrings(value: unknown, out: string[]): void {
-  if (typeof value === "string") {
-    out.push(value);
-  } else if (Array.isArray(value)) {
-    for (const item of value) {
-      collectStrings(item, out);
-    }
-  } else if (value !== null && typeof value === "object") {
-    for (const item of Object.values(value)) {
-      collectStrings(item, out);
-    }
-  }
-}
-
-function resultContainsKey(
-  result: GatewayUsageResult,
-  keys: readonly string[],
-): boolean {
-  const strings: string[] = [];
-  collectStrings(result, strings);
-  return strings.some((text) => textContainsKey(text, keys));
-}
+const KEY_ECHO_MESSAGE =
+  "OmniRoute echoed a configured virtual key in its response; the reading is withheld.";
 
 function resolveObservedAt(
   primaryAccount: OmniRouteAccountQuota | null,
@@ -1861,15 +1907,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     options: GatewayCollectOptions,
   ): Promise<GatewayUsageResult> {
     try {
-      const result = await this.collectReading(target, options);
-      // Backstop: no gateway-provided text (plan, window or model labels,
-      // scope tags) may carry the key into the card, not even reformatted.
-      if (resultContainsKey(result, [target.apiKey])) {
-        return errorResult(
-          "OmniRoute echoed the virtual key in its response; the reading is withheld.",
-        );
-      }
-      return result;
+      return await this.collectReading(target, options);
     } catch (error) {
       if (error instanceof InvalidReadingError) {
         return errorResult(
@@ -1956,6 +1994,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     }
 
     const status = parsedStatus.data;
+    // Every configured key, checked locally only: gateway-provided text that
+    // carries one of them (even reformatted) is never shown or cached.
+    const keys = [target.apiKey, ...(options.knownKeys ?? [])];
+    if (gatewayDataContainsKey(status, keys, false)) {
+      return errorResult(KEY_ECHO_MESSAGE);
+    }
     const expectedProvider = canonicalizeProvider(
       target.gatewayProviderHint ?? target.providerId,
     );
@@ -1967,9 +2011,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
             (account) => canonicalizeProvider(account.provider) === expectedProvider,
           ).length ?? 0);
     const weeklySpend = extractWeeklySpend(status);
-    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend, [
-      target.apiKey,
-    ]);
+    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend, keys);
 
     let quotaEnrichment: QuotaEnrichmentResult = { kind: "disabled" };
     if (expectedProvider === "claude" || expectedProvider === "codex") {
@@ -1978,6 +2020,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         expectedProvider,
         options.signal,
       );
+      if (
+        quotaEnrichment.kind === "ok" &&
+        gatewayDataContainsKey(quotaEnrichment.data, keys)
+      ) {
+        return errorResult(KEY_ECHO_MESSAGE, planLabel);
+      }
     }
 
     // Use post-fetch timestamp so resetsAt values that elapsed during the HTTP

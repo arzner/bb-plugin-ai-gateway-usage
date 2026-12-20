@@ -506,6 +506,7 @@ export class UsageService {
     const fetchPromise = (async (): Promise<GatewayUsageResult> => {
       try {
         const result = await adapter.collect(target, {
+          knownKeys: this.getConfig().targets.map((t) => t.apiKey),
           refresh: input.refresh,
           signal: controller.signal,
           nowMs: this.now(),

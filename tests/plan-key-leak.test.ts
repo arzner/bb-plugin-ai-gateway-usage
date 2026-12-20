@@ -31,6 +31,7 @@ async function collectWith(
   apiKey = KEY,
   weeklyCost: number | null = 1.5,
   limits: unknown[] = [],
+  knownKeys: string[] = [],
 ) {
   const adapter = new OmniRouteUsageAdapter({
     fetchImpl: async (input) =>
@@ -56,6 +57,7 @@ async function collectWith(
         : new Response("Not Found", { status: 404 }),
   });
   return adapter.collect(target(apiKey), {
+    knownKeys,
     refresh: true,
     signal: new AbortController().signal,
     nowMs: NOW_MS,
@@ -114,8 +116,46 @@ describe("plan values that contain or look like a key", () => {
     expect(textContainsKey(JSON.stringify(result), [KEY])).toBe(false);
   });
 
+  it("withholds a reading that shows another configured key", async () => {
+    const other = "sk-test-claude-55bC76X2";
+    const limit = { metric: "usd", window: "daily", limit: 10, used: 1 };
+    const result = await collectWith({ plan: "pro" }, KEY, 1.5, [
+      { ...limit, scope: { type: "key", value: other } },
+      { ...limit, scope: { type: "model", value: "gpt" } },
+    ], [KEY, other]);
+    expect(result.usage.status).toBe("error");
+    expect(JSON.stringify(result)).not.toContain("55bC76X2");
+  });
+
+  it("matches a short key reformatted, as whole tokens only", async () => {
+    const short = "sk-A1b";
+    expect(formatPlanName("Sk A1b", [short])).toBeNull();
+    const result = await collectWith(
+      { plan: "pro", quotas: { "weekly sk a1b": { usedPercentage: 10 } } },
+      short,
+    );
+    expect(result.usage.status).toBe("error");
+    expect(textContainsKey(JSON.stringify(result), [short])).toBe(false);
+  });
+
+  it("checks the plan after removing known prefixes", () => {
+    expect(formatPlanName("default_claude_abc_def_1234", [KEY])).toBeNull();
+    expect(formatPlanName("default_claude_sk-live-other", [KEY])).toBeNull();
+    expect(formatPlanName("default_claude_max_5x", [KEY])).toBe("Max 5x");
+  });
+
+  it("does not treat contract words as a short key", async () => {
+    for (const key of ["wee", "ok", "status", "limit", "7d", "week"]) {
+      const result = await collectWith({ plan: "prolite" }, key);
+      expect(result.usage.status, key).toBe("ok");
+      expect(result.usage.planLabel, key).toBe("Prolite · 7d $1.50");
+    }
+  });
+
   it("does not match short generic keys inside ordinary text", () => {
     expect(textContainsKey("Weekly limit", ["wee"])).toBe(false);
     expect(textContainsKey("x-wee-y", ["wee"])).toBe(true);
+    expect(textContainsKey("token", ["ok"])).toBe(false);
+    expect(textContainsKey("prefixskabcdef1234suffix", [KEY])).toBe(true);
   });
 });

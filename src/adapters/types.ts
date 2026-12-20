@@ -26,6 +26,11 @@ export interface GatewayCollectOptions {
   readonly now?: () => number;
   readonly fetchFn?: typeof fetch;
   readonly timeoutMs?: number;
+  /**
+   * Every configured key (of all targets). Used only locally to make sure no
+   * gateway-provided text shows one of them; never sent anywhere.
+   */
+  readonly knownKeys?: readonly string[];
 }
 
 export type GatewayCollectResult = GetResourceOutput;
