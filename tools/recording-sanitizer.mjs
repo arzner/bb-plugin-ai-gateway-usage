@@ -299,22 +299,75 @@ export function recordingSchema(path) {
 // Aliases
 // ---------------------------------------------------------------------------
 
-/** First numeric alias: far from the small numbers the adapter uses itself (slots). */
+/** First numeric alias candidate. */
 export const FIRST_NUMBER_ALIAS = 9001;
+
+/**
+ * Every string and number in a response, and the digit runs inside its
+ * strings: what an alias must never equal or be part of.
+ */
+function rawValues(value, out = { strings: [], numbers: new Set() }) {
+  if (typeof value === "string") {
+    out.strings.push(value.toLowerCase());
+    for (const run of value.match(/\d+/gu) ?? []) out.numbers.add(Number(run));
+  } else if (typeof value === "number") {
+    out.numbers.add(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) rawValues(item, out);
+  } else if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      rawValues(key, out);
+      rawValues(item, out);
+    }
+  }
+  return out;
+}
+
+/** The largest number of accounts in one pool: the adapter's implicit slots run 1..n. */
+function implicitSlotCount(value) {
+  const pools = Array.isArray(value?.pools) ? value.pools : [];
+  return Math.max(0, ...pools.map((pool) => (Array.isArray(pool?.accounts) ? pool.accounts.length : 0)));
+}
 
 /**
  * A new alias table for one run. `alias(raw, prefix)` gives every distinct
  * value one alias: strings are compared trimmed (as the adapter does), an
  * empty string stays empty. String aliases look like `pool-x1`, numbers count
- * up from 9001: both are distinct from anything the adapter writes itself, so
- * a replay can map them back (`reverse()`: alias -> raw, as strings).
+ * up from 9001. `reserve(response)` is called for every response before it is
+ * sanitized: a candidate alias is skipped when any value of the run equals it
+ * or contains it (or, for a number, one of the adapter's implicit slots does),
+ * and a response that contains an alias already issued is refused. So an
+ * alias is never part of anything else, and a replay can map it back
+ * (`reverse()`: alias -> raw, as strings).
  */
 export function createAliasTable() {
   const table = new Map();
   const reverse = new Map();
-  let nextNumber = FIRST_NUMBER_ALIAS;
   const counters = new Map();
+  const strings = [];
+  const numbers = new Set();
+  let slots = 0;
+  let nextNumber = FIRST_NUMBER_ALIAS;
+  const stringTaken = (candidate) => {
+    const forms = [candidate, candidate.replace(/-/gu, "_"), candidate.replace(/-/gu, "")];
+    return strings.some((raw) => forms.some((form) => raw.includes(form)));
+  };
+  const numberTaken = (candidate) => numbers.has(candidate) || candidate <= slots;
   return {
+    reserve(response) {
+      const raw = rawValues(response);
+      const count = implicitSlotCount(response);
+      for (const alias of reverse.keys()) {
+        const numeric = /^\d+$/u.test(alias);
+        const forms = [alias, alias.replace(/-/gu, "_"), alias.replace(/-/gu, "")];
+        if (numeric ? raw.numbers.has(Number(alias)) || Number(alias) <= count : raw.strings.some((v) => forms.some((f) => v.includes(f)))) {
+          throw new RecordingRefused("a value equals an alias issued earlier in this run");
+        }
+      }
+      strings.push(...raw.strings);
+      for (const n of raw.numbers) numbers.add(n);
+      slots = Math.max(slots, count);
+    },
     alias(raw, prefix) {
       if (typeof raw === "string" && raw.trim() === "") return "";
       const value = typeof raw === "string" ? raw.trim() : raw;
@@ -322,9 +375,12 @@ export function createAliasTable() {
       if (!table.has(id)) {
         let alias;
         if (typeof value === "number") {
+          while (numberTaken(nextNumber)) nextNumber += 1;
           alias = nextNumber++;
         } else {
-          const n = (counters.get(prefix) ?? 0) + 1;
+          let n = counters.get(prefix) ?? 0;
+          do n += 1;
+          while (stringTaken(`${prefix}-x${n}`));
           counters.set(prefix, n);
           alias = `${prefix}-x${n}`;
         }
@@ -358,7 +414,8 @@ export function sharePeriod(dim) {
 function canonicalTime(value) {
   if (typeof value !== "string") return undefined;
   const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || ms < 0 || ms > Date.UTC(9999, 11, 31)) return undefined;
+  // Any time the adapter can parse, as it re-serializes it.
+  if (!Number.isFinite(ms)) return undefined;
   return new Date(ms).toISOString();
 }
 
@@ -451,6 +508,7 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
         return DROP;
     }
   };
+  aliases.reserve(value);
   const adapterSchema = ADAPTER_SCHEMAS.get(schema);
   if (adapterSchema && !adapterSchema.safeParse(value).success) refuse("", "response does not match the plugin's schema");
   const result = walk(value, schema, "");

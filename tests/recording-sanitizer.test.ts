@@ -135,10 +135,12 @@ describe("sanitizeRecording", () => {
       limits: [
         { metric: "usd", window: "daily", limit: 1, used: 0, resetAt: "2099-01-01T00:00:00.123471108392651Z" },
         { metric: "usd", window: "weekly", limit: 1, used: 0, resetAt: "2099-99-99T99:99:99.31415926Z" },
+        { metric: "usd", window: "monthly", limit: 1, used: 0, resetAt: "9999-12-31T23:59:59.999Z" },
       ],
     });
     expect(out.limits[0].resetAt).toBe("2099-01-01T00:00:00.123Z");
     expect(out.limits[1].resetAt).toBeUndefined();
+    expect(out.limits[2].resetAt).toBe("9999-12-31T23:59:59.999Z");
   });
 
   it.each([
@@ -210,6 +212,21 @@ describe("sanitizeRecording", () => {
     const q = sanitize(quota, { schema: QUOTA_SCHEMA, aliases });
     expect(s.accountQuotas[0].connectionId).toBe("conn-x1");
     expect(q.pools[0].accounts[0].connectionId).toBe("conn-x1");
+  });
+
+  it("never issues an alias that a value of the run contains, and refuses one issued earlier", () => {
+    const aliases = createAliasTable();
+    const status = loadFixture("codex-status.json", NOW_MS);
+    status.accountQuotas[0].label = "team conn-x1 and account-x1";
+    status.accountQuotas[0].connectionId = "conn-acme";
+    const out = sanitize(status, { aliases });
+    expect(out.accountQuotas[0].connectionId).toBe("conn-x2");
+    expect(out.accountQuotas[0].label).toBe("account-x2");
+    const quota = loadFixture("claude-quota.json", NOW_MS);
+    quota.pools[0].name = "conn-x2";
+    expect(() => sanitize(quota, { schema: QUOTA_SCHEMA, aliases })).toThrow(
+      "a value equals an alias issued earlier in this run",
+    );
   });
 
   it("refuses a recording whose kept values equal a key", () => {
@@ -294,8 +311,15 @@ describe("replayDifferences", () => {
   });
 
   it("compares only the spend of an aliased plan", () => {
-    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan-x1 · 7d $1.42"), none, NOW_MS)).toEqual([]);
-    expect(replayDifferences(ok([], null as unknown as string), ok([], "9001"), none, NOW_MS)).toEqual([]);
+    const plans = new Map([
+      ["plan-x1", "Acme Gold"],
+      ["9001", "4711"],
+    ]);
+    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan X1 · 7d $1.42"), plans, NOW_MS)).toEqual([]);
+    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan X1 · 7d $1.43"), plans, NOW_MS)).toEqual(["plan label"]);
+    expect(replayDifferences(ok([], "4711"), ok([], "9001"), plans, NOW_MS)).toEqual([]);
+    // Not an alias of this run: compared exactly.
+    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan X2 · 7d $1.42"), plans, NOW_MS)).toEqual(["plan label"]);
     // A plan shown whole: `·` and `$` are outside the shown character set.
     expect(replayDifferences(ok([], "Acme Gold · 7d $99"), ok([], "Acme Gold · 7d $99"), none, NOW_MS)).toEqual([]);
   });
@@ -392,11 +416,48 @@ describe("recording and replay through the plugin in the fake host", () => {
       { id: "budget-in", metric: "tokens", tokenMetric: "input", window: "weekly", limit: 100, used: 30 },
       { id: "budget-out", metric: "tokens", tokenMetric: "output", window: "weekly", limit: 100, used: 70 },
       { id: "req", metric: "requests", window: "daily", limit: 10, used: 1, scope: { type: "key", value: "dev-5h" } },
+      { id: "req-2", metric: "requests", window: "daily", limit: 20, used: 4, scope: { type: "key", value: "ops" } },
     ];
     const routes = {
       [KEYS.codex]: { status: { body: status }, quota: { codex: { http: 404 } } },
     };
+    const { original } = await replaysSame(routes, { codex: KEYS.codex }, "codex");
+    expect(JSON.stringify(original.codex.usage.windows)).toContain("dev-5h");
+  });
+
+  it.each([
+    ["a private plan", "Acme Gold", undefined],
+    ["a plan equal to the account label", "Acme Gold", "Acme Gold"],
+    ["a numeric plan equal to the first number alias", 9001, undefined],
+  ])("replays %s the same", async (_name, plan, label) => {
+    const status = loadFixture("codex-status.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    status.accountQuotas[0].plan = plan;
+    if (label !== undefined) status.accountQuotas[0].label = label;
+    const routes = {
+      [KEYS.codex]: { status: { body: status }, quota: { codex: { http: 404 } } },
+    };
     await replaysSame(routes, { codex: KEYS.codex }, "codex");
+  });
+
+  it.each([
+    ["string slots", ["first", "second"], "p1"],
+    ["a slot equal to the next number alias", [9002, 17], "p1"],
+    ["slots equal to number aliases", [9001, 9002], "p1"],
+    ["a pool name containing a number alias", [7, 8], "east-9001"],
+    ["a pool name equal to a string alias", [7, 8], "pool-x1"],
+  ])("replays accounts with %s the same", async (_name, slotValues, poolName) => {
+    const quota = loadFixture("claude-quota.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    const account = quota.pools[0].accounts[0];
+    quota.pools[0].name = poolName;
+    quota.pools[0].accounts = (slotValues as Array<string | number>).map((slot, i) => ({
+      ...JSON.parse(JSON.stringify(account)),
+      slot,
+      connectionId: `conn-${i}`,
+    }));
+    const routes = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body: quota } } },
+    };
+    await replaysSame(routes, { claude: KEYS.claude }, "claude-code");
   });
 
   it("records a key shared by two providers once", async () => {
@@ -449,8 +510,13 @@ describe("recording and replay through the plugin in the fake host", () => {
     const { proxy } = await record(routes, { codex: KEYS.codex });
     const late = await fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${KEYS.codex}` } });
     expect(late.status).toBe(503);
+    const head = await fetch(`${proxy.baseUrl}/v1/me/status`, { method: "HEAD" });
+    expect(head.status).toBe(503);
     await proxy.settled();
-    expect(proxy.recordErrors).toEqual(["/v1/me/status: a request arrived after the recordings were checked"]);
+    expect(proxy.recordErrors).toEqual([
+      "/v1/me/status: a request arrived after the recordings were checked",
+      "/v1/me/status: a request arrived after the recordings were checked",
+    ]);
   });
 
   it.each([

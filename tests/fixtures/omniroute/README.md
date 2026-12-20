@@ -22,6 +22,7 @@ Timestamps are re-serialized. A response the plugin's own schema rejects,
 or a recording that still contains a key, the gateway's host name, an e-mail
 address, or a token-like string, is refused. The run replays the recordings
 through the built plugin and writes them only when every reading is the
-same once the replay's aliases (`pool-x1`, numbers from 9001) are mapped back
-to the values they replaced. Review each file anyway before copying it here, and replace
+same once the replay's aliases (`pool-x1`, numbers from 9001; never equal
+to or part of any value of the run, nor an implicit slot) are mapped back to
+the values they replaced. Review each file anyway before copying it here, and replace
 timestamps with the placeholders.

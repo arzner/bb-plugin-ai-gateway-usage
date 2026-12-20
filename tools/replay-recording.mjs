@@ -98,30 +98,35 @@ function slugify(value) {
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
 /**
- * Map a replayed text back to the original's identifiers: every alias (`pool-x1`,
- * 9001, …; in ids also in slug form) becomes the raw value it replaced. The
- * aliases are distinct from anything the adapter writes itself, so nothing
- * else is touched.
+ * Map a replayed text back to the original's values in one pass: every alias
+ * (`pool-x1`, 9001, …) becomes the raw value it replaced; in ids also its slug
+ * form (`pool_x1` -> the raw value's slug), and an alias as is (slots go into
+ * ids unchanged). Aliases never equal or occur in any value of the run
+ * (createAliasTable), so nothing else is touched, and a restored value is
+ * never replaced again.
  */
 function unalias(text, reverse, isId) {
-  if (typeof text !== "string") return text;
-  let out = text;
-  const entries = [...reverse].sort((a, b) => b[0].length - a[0].length);
-  for (const [alias, raw] of entries) {
-    const numeric = /^\d+$/u.test(alias);
-    const from = isId && !numeric ? slugify(alias) : alias;
-    const to = isId && !numeric ? slugify(raw) : raw;
-    const pattern = numeric
-      ? new RegExp(`(?<![0-9])${escape(from)}(?![0-9])`, "gu")
-      : new RegExp(`(?<![A-Za-z0-9])${escape(from)}(?![A-Za-z0-9])`, "giu");
-    out = out.replace(pattern, () => to);
+  if (typeof text !== "string" || reverse.size === 0) return text;
+  const map = new Map();
+  for (const [alias, raw] of reverse) {
+    map.set(alias.toLowerCase(), raw);
+    if (isId && !/^\d+$/u.test(alias)) map.set(slugify(alias), slugify(raw));
   }
-  return out;
+  const forms = [...map.keys()].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(
+    forms.map((form) => (/^\d+$/u.test(form) ? `(?<![0-9])${escape(form)}(?![0-9])` : escape(form))).join("|"),
+    "giu",
+  );
+  return text.replace(pattern, (match) => map.get(match.toLowerCase()) ?? match);
 }
 
-/** Whether a shown plan name is an alias (`Plan-x1`, `9001`). */
-function isAliasedPlan(plan) {
-  return /^[a-z]+-x\d+$/iu.test(plan) || /^9\d{3,}$/u.test(plan);
+/** Letters and digits only, lowercased. */
+const plain = (text) => text.toLowerCase().replace(/[^a-z0-9]+/gu, "");
+
+/** Whether a shown plan name is one of the run's aliases, however formatted (`Plan X1`). */
+function isAliasedPlan(plan, reverse) {
+  if (!plan) return false;
+  return [...reverse.keys()].some((alias) => plain(alias) === plain(plan));
 }
 
 /**
@@ -143,7 +148,7 @@ export function replayDifferences(original, replayed, reverse = new Map(), nowMs
   }
   const planA = original.usage.planLabel ?? null;
   const planB = replayed.usage.planLabel ?? null;
-  if (isAliasedPlan(planPartOf(planB)) ? spendOf(planA) !== spendOf(planB) : planA !== planB) {
+  if (isAliasedPlan(planPartOf(planB), reverse) ? spendOf(planA) !== spendOf(planB) : planA !== planB) {
     diffs.push("plan label");
   }
   if (status(original) === "ok") {

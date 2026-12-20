@@ -209,16 +209,16 @@ export function startMockOmniRoute({
     const key = bearer(req);
     requests.push({ method: req.method, url });
 
-    if (req.method !== "GET") {
-      respond(res, { http: 405 });
-      return;
-    }
-
     if (recordNames && !recording) {
       // The recordings are being checked: nothing more reaches the gateway,
       // and the run fails.
       recordErrors.push(`${url}: a request arrived after the recordings were checked`);
       respond(res, { http: 503 });
+      return;
+    }
+
+    if (req.method !== "GET") {
+      respond(res, { http: 405 });
       return;
     }
 
