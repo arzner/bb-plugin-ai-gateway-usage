@@ -96,13 +96,23 @@ export function allowListed(source, realHome = homedir()) {
 /**
  * The environment of npm when the live check installs bb-app: the
  * allow-listed variables only (no npm_config_* of this machine, such as a
- * proxy), its own HOME (so no real ~/.npmrc) and npm cache under `cache`.
+ * proxy), its own HOME and npm cache under `cache`, and user and global
+ * config files of its own (`npmConfigFiles()`), so neither the real
+ * ~/.npmrc nor npm's installation-wide etc/npmrc applies. The caller
+ * creates those files empty.
  */
+/** The user and global npm config files of the live check's npm, both kept empty. */
+export function npmConfigFiles(cache) {
+  return { user: join(cache, "npm-home", ".npmrc"), global: join(cache, "npm-globalconfig") };
+}
+
 export function npmEnv(source, cache, realHome = homedir()) {
   return {
     ...allowListed(source, realHome),
     HOME: join(cache, "npm-home"),
     npm_config_cache: join(cache, "npm-cache"),
+    npm_config_userconfig: npmConfigFiles(cache).user,
+    npm_config_globalconfig: npmConfigFiles(cache).global,
     npm_config_update_notifier: "false",
     npm_config_fund: "false",
     npm_config_audit: "false",

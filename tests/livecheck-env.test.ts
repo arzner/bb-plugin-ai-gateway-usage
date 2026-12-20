@@ -14,7 +14,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error -- plain ESM tool module without type declarations
-import { bbServesApp, directGet, guardNetworkEnv, npmEnv, passThroughEnv, usesEnvProxyOption } from "../tools/livecheck-env.mjs";
+import { bbServesApp, directGet, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv, usesEnvProxyOption } from "../tools/livecheck-env.mjs";
+// @ts-expect-error -- plain ESM tool module without type declarations
+import { directUpstreamGet } from "../tools/mock-omniroute.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROXY = /^(NODE_USE_ENV_PROXY|NODE_OPTIONS|HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/iu;
@@ -108,28 +110,40 @@ describe("npmEnv", () => {
       PATH: "/usr/bin",
       HOME: "/cache/x/npm-home",
       npm_config_cache: "/cache/x/npm-cache",
+      npm_config_userconfig: "/cache/x/npm-home/.npmrc",
+      npm_config_globalconfig: "/cache/x/npm-globalconfig",
       npm_config_update_notifier: "false",
       npm_config_fund: "false",
       npm_config_audit: "false",
     });
   });
 
-  it("keeps npm away from a proxy in the environment and in the real ~/.npmrc", () => {
+  it("keeps npm away from a proxy in the environment, the real ~/.npmrc and the global npmrc", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "livecheck-npm-env-"));
     try {
       const realHome = path.join(dir, "real-home");
       mkdirSync(realHome);
       writeFileSync(path.join(realHome, ".npmrc"), "proxy=http://127.0.0.1:9/\nhttps-proxy=http://127.0.0.1:9/\n");
+      // Stands in for npm's installation-wide etc/npmrc.
+      const globalRc = path.join(dir, "global-npmrc");
+      writeFileSync(globalRc, "proxy=http://127.0.0.1:8/\nhttps-proxy=http://127.0.0.1:8/\n");
       const source = { ...baselineEnv(), HOME: realHome, npm_config_proxy: "http://127.0.0.1:9/", npm_config_https_proxy: "http://127.0.0.1:9/" };
       const get = (env: Record<string, string>, name: string) =>
         spawnSync("npm", ["config", "get", name], { env, cwd: dir, encoding: "utf8" }).stdout.trim();
       // The control: npm with this environment as is would use the proxy.
       expect(get(source, "proxy")).toBe("http://127.0.0.1:9/");
+      // ... and so would npm reading the global npmrc.
+      const { npm_config_proxy: _p, npm_config_https_proxy: _h, ...withoutVariables } = source;
+      expect(get({ ...withoutVariables, HOME: dir, npm_config_globalconfig: globalRc }, "proxy")).toBe("http://127.0.0.1:8/");
       const cache = path.join(dir, "cache");
-      const env = npmEnv(source, cache, realHome);
+      const env = npmEnv({ ...source, npm_config_globalconfig: globalRc }, cache, realHome);
       mkdirSync(env.HOME!, { recursive: true });
+      const files = npmConfigFiles(cache);
+      for (const file of [files.user, files.global]) writeFileSync(file, "");
       expect(get(env, "proxy")).toBe("null");
       expect(get(env, "https-proxy")).toBe("null");
+      expect(get(env, "globalconfig")).toBe(files.global);
+      expect(get(env, "userconfig")).toBe(files.user);
       expect(get(env, "cache")).toBe(path.join(cache, "npm-cache"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -201,6 +215,27 @@ describe("the readiness probe", () => {
 });
 
 describe("the test gateway's real-gateway mode", () => {
+  it("ends a request to an upstream that trickles bytes at the overall deadline", async () => {
+    const timers = new Set<NodeJS.Timeout>();
+    const upstream = await server((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      // A byte every 100 ms: the socket is never idle long enough for its own timeout.
+      const timer = setInterval(() => res.write(" "), 100);
+      timers.add(timer);
+      res.on("close", () => clearInterval(timer));
+    });
+    try {
+      const started = Date.now();
+      await expect(directUpstreamGet(`http://127.0.0.1:${upstream.port}`, "/v1/me/status", {}, { timeoutMs: 600 })).rejects.toThrow();
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(500);
+      expect(elapsed).toBeLessThan(3000);
+    } finally {
+      for (const timer of timers) clearInterval(timer);
+      await upstream.close();
+    }
+  });
+
   it("reaches the real gateway directly, never through Node's env proxy", async () => {
     const proxy = await server((_req, res) => {
       res.writeHead(502);

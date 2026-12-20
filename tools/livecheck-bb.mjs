@@ -76,7 +76,7 @@ import {
   verifyKeyFileTarget,
 } from "./livecheck-scenarios.mjs";
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
-import { allowListed, bbServesApp, guardNetworkEnv, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
+import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
@@ -180,6 +180,8 @@ function findBbApp(version) {
   const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "bb-plugin-ai-gateway-usage");
   const env = npmEnv(process.env, cache);
   mkdirSync(env.HOME, { recursive: true, mode: 0o700 });
+  // npm's user and global config: empty files of this run, rewritten each time.
+  for (const file of Object.values(npmConfigFiles(cache))) writeFileSync(file, "", { mode: 0o600 });
   try {
     const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8", env, cwd: cache });
     const global = join(root.trim(), "bb-app");

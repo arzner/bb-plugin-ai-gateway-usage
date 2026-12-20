@@ -77,7 +77,10 @@ export function directUpstreamGet(origin, path, headers, { limit = MAX_PROXY_BOD
   const transport = url.protocol === "https:" ? https : http;
   const agent = new transport.Agent({ keepAlive: false });
   return new Promise((resolve, reject) => {
-    const req = transport.request(url, { method: "GET", headers, agent, timeout: timeoutMs }, (res) => {
+    // An overall deadline (signal) as well as the socket-inactivity timeout:
+    // an upstream that trickles bytes must not hold the request open.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const req = transport.request(url, { method: "GET", headers, agent, timeout: timeoutMs, signal }, (res) => {
       const chunks = [];
       let total = 0;
       res.on("data", (chunk) => {
