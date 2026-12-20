@@ -72,52 +72,30 @@ export async function replayRecordings(recordings, names, serverModule) {
   }
 }
 
-function slugify(value) {
-  const slug = value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/gu, "_")
-    .replace(/^_+|_+$/gu, "");
-  return slug.length > 0 ? slug : "item";
-}
-
 /** The spend at the end of a plan label (`Prolite · 7d $0.26` -> `7d $0.26`). */
 function spendOf(planLabel) {
+  // A shown plan name never contains `·` or `$` (formatPlanName's character
+  // set), so the spend is always the last segment when present.
   return /(?:^| · )(7d ≥?\$[\d.]+)$/u.exec(planLabel ?? "")?.[1] ?? null;
 }
 
+/** The public part of a window label: its first word and its periods. */
+function labelSignature(label) {
+  return [label.split(/\s+/u)[0] ?? "", ...(label.match(/(?<![A-Za-z0-9])\d+[hdm](?![A-Za-z0-9])/gu) ?? [])];
+}
+
 /**
- * Differences between an original reading and its replay. The original's
- * identifiers are first replaced with their aliases (`aliasEntries`: raw ->
- * alias, also in slug form inside ids), so the replay must match exactly:
- * status, every window (id, label, kind, model, percentage, reset, cost),
- * and the plan label (only its spend when the plan itself was aliased).
- * Reset times at or before `nowMs` count as elapsed (null) on both sides.
+ * Differences between an original reading and its replay.
+ *
+ * Window ids and whole labels are not compared: parts of them come from
+ * identifiers the sanitizer replaced, so they differ by design. What a window
+ * means is compared exactly, as a multiset (order may follow the replaced
+ * names): kind, model, percentage, reset, cost, and the public part of the
+ * label, its first word and its periods (`Share 5h …` -> `Share`, `5h`). The plan label is compared exactly unless the
+ * plan was replaced (`planAliased`); then only its spend is. Reset times at or
+ * before `nowMs` count as elapsed (null) on both sides.
  */
-export function replayDifferences(original, replayed, aliasEntries, nowMs) {
-  const entries = [...aliasEntries].filter(([raw]) => raw.length > 0).sort((a, b) => b[0].length - a[0].length);
-  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  // Whole values only: an identifier never replaces part of a word.
-  const replaceWhole = (text, raw, alias) =>
-    text.replace(new RegExp(`(?<![A-Za-z0-9_])${escape(raw)}(?![A-Za-z0-9_])`, "gu"), alias);
-  const substitute = (text, isId) => {
-    if (typeof text !== "string") return text;
-    let out = text;
-    for (const [raw, alias] of entries) {
-      out = replaceWhole(out, raw, alias);
-      if (isId) out = replaceWhole(out, slugify(raw), slugify(alias));
-    }
-    return out;
-  };
-  const resets = (value) => (value !== null && Date.parse(value) <= nowMs ? null : value);
-  const windows = (result, mapNames) =>
-    result.usage.windows.map((w) => ({
-      ...w,
-      id: mapNames ? substitute(w.id, true) : w.id,
-      label: mapNames ? substitute(w.label, false) : w.label,
-      model: mapNames ? substitute(w.model, false) : w.model,
-      resetsAt: resets(w.resetsAt),
-    }));
+export function replayDifferences(original, replayed, { planAliased = false } = {}, nowMs = Date.now()) {
   const diffs = [];
   const status = (r) => r?.usage?.status ?? "missing";
   if (status(original) !== status(replayed)) {
@@ -126,14 +104,18 @@ export function replayDifferences(original, replayed, aliasEntries, nowMs) {
   }
   const planA = original.usage.planLabel ?? null;
   const planB = replayed.usage.planLabel ?? null;
-  const planAliased = /(?:^|\b)Plan \d+(?: · |$)/u.test(planB ?? "");
   if (planAliased ? spendOf(planA) !== spendOf(planB) : planA !== planB) {
     diffs.push("plan label");
   }
   if (status(original) === "ok") {
-    const a = JSON.stringify(windows(original, true));
-    const b = JSON.stringify(windows(replayed, false));
-    if (a !== b) diffs.push("windows");
+    const resets = (value) => (value !== null && Date.parse(value) <= nowMs ? null : value);
+    const meaning = (result) =>
+      result.usage.windows
+        .map((w) =>
+          JSON.stringify([labelSignature(w.label), w.kind, w.model, w.usedPercent, resets(w.resetsAt), w.cost?.usedUsdCents ?? null, w.cost?.limitUsdCents ?? null]),
+        )
+        .sort();
+    if (JSON.stringify(meaning(original)) !== JSON.stringify(meaning(replayed))) diffs.push("windows");
   }
   return diffs;
 }

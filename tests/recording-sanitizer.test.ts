@@ -12,6 +12,7 @@ import { loadFixture, startMockOmniRoute } from "../tools/mock-omniroute.mjs";
 import {
   createAliasTable,
   DIMENSION_FIELDS,
+  planWasAliased,
   QUOTA_SCHEMA,
   recordingSchema,
   sanitizeRecording,
@@ -96,10 +97,10 @@ describe("recording schemas mirror the adapter's", () => {
 });
 
 describe("sanitizeRecording", () => {
-  it("drops unknown fields and aliases identifiers of any type", () => {
+  it("drops unknown fields and aliases identifiers", () => {
     const status = loadFixture("codex-status.json", NOW_MS);
     status.generatedAt = "2026-12-17T21:59:00.000Z";
-    status.apiKey = { id: 4711, name: "acme-prod-codex" };
+    status.apiKey = { id: "4711", name: "acme-prod-codex" };
     status.accountQuotas[0].label = "ja***@acme.example";
     status.accountQuotas[0].connectionId = " conn-acme ";
     status.limits[0].id = "limit-acme-42";
@@ -107,7 +108,7 @@ describe("sanitizeRecording", () => {
     const out = sanitize(status);
     expect(out.generatedAt).toBeUndefined();
     expect(out.limits[0].internalNote).toBeUndefined();
-    expect(out.apiKey).toEqual({ id: 1, name: "key-1" });
+    expect(out.apiKey).toEqual({ id: "key-1", name: "key-2" });
     expect(out.accountQuotas[0].label).toBe("account-1");
     expect(out.accountQuotas[0].connectionId).toBe("conn-1");
     expect(out.limits[0].id).toBe("limit-1");
@@ -162,11 +163,14 @@ describe("sanitizeRecording", () => {
     expect(() => sanitize({ accountQuotas: [{ provider: "acme-proxy" }] })).toThrow(
       "unlisted value at accountQuotas[0].provider",
     );
+    // Responses the plugin's own schema rejects are refused before sanitizing.
     expect(() => sanitize({ limits: [{ metric: "usd", window: "daily", used: 0 }] })).toThrow(
-      "missing required field at limits[0].limit",
+      "response does not match the plugin's schema",
     );
-    expect(() => sanitize({ success: true }, { schema: QUOTA_SCHEMA })).toThrow("missing required field at pools");
-    expect(() => sanitize("not an object")).toThrow("not a JSON object");
+    expect(() => sanitize({ success: true }, { schema: QUOTA_SCHEMA })).toThrow(
+      "response does not match the plugin's schema",
+    );
+    expect(() => sanitize("not an object")).toThrow("response does not match the plugin's schema");
   });
 
   it("aliases model window ids and dimension names but keeps the share period", () => {
@@ -232,27 +236,46 @@ describe("replayDifferences", () => {
   });
 
   it("notices a changed share period, a dropped cost, and a changed spend", () => {
-    expect(replayDifferences(ok([w("Share 5h")]), ok([w("Share 7d")]), [], NOW_MS)).toEqual(["windows"]);
+    expect(replayDifferences(ok([w("Share 5h")]), ok([w("Share 7d")]), {}, NOW_MS)).toEqual(["windows"]);
     expect(
-      replayDifferences(ok([w("Key 1d", { cost: { usedUsdCents: 500, limitUsdCents: 2000 } })]), ok([w("Key 1d")]), [], NOW_MS),
+      replayDifferences(ok([w("Key 1d", { cost: { usedUsdCents: 500, limitUsdCents: 2000 } })]), ok([w("Key 1d")]), {}, NOW_MS),
     ).toEqual(["windows"]);
-    expect(replayDifferences(ok([], "Plan 1 · 7d $1.42"), ok([], "Plan 1 · 7d $1.43"), [], NOW_MS)).toEqual([
+    expect(
+      replayDifferences(ok([], "Plan 1 · 7d $1.42"), ok([], "Plan 1 · 7d $1.43"), { planAliased: true }, NOW_MS),
+    ).toEqual(["plan label"]);
+    expect(replayDifferences(ok([], "Max 5x · 7d $1.42"), ok([], "Max 20x · 7d $1.42"), {}, NOW_MS)).toEqual([
       "plan label",
     ]);
   });
 
-  it("maps the original's identifiers to their aliases before comparing", () => {
+  it("ignores names that came from replaced identifiers, in ids, labels, and order", () => {
     expect(
       replayDifferences(
-        ok([w("Share 5h · acme-pool", { id: "share:acme_pool" })]),
-        ok([w("Share 5h · pool-1", { id: "share:pool_1" })]),
-        [["acme-pool", "pool-1"]],
+        ok([w("Share 5h acme-pool#7", { id: "share:acme_pool:s7:5h" }), w("Key 1d", { id: "limit:budget" })]),
+        ok([w("Key 1d", { id: "limit:limit_1" }), w("Share 5h pool-1#1", { id: "share:pool_1:s1:5h" })]),
+        {},
         NOW_MS,
       ),
     ).toEqual([]);
-    expect(replayDifferences(ok([], "Acme Gold · 7d $99 · 7d $1.42"), ok([], "Plan 1 · 7d $1.42"), [], NOW_MS)).toEqual(
-      [],
-    );
+    // A public window id that equals a replaced dimension name stays as it is.
+    expect(
+      replayDifferences(ok([w("Session (5h)", { id: "session_5h" })]), ok([w("Session (5h)", { id: "session_5h" })]), {}, NOW_MS),
+    ).toEqual([]);
+  });
+
+  it("compares only the spend of a replaced plan", () => {
+    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan 1 · 7d $1.42"), { planAliased: true }, NOW_MS)).toEqual([]);
+    expect(replayDifferences(ok([], null as unknown as string), ok([], "1"), { planAliased: true }, NOW_MS)).toEqual([]);
+    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: 1 }] })).toBe(true);
+    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: "account-1" }] })).toBe(true);
+    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: "prolite" }] })).toBe(false);
+  });
+
+  it("treats a reset that elapsed by the comparison time as elapsed on both sides", () => {
+    const soon = new Date(NOW_MS + 300).toISOString();
+    expect(
+      replayDifferences(ok([w("Key 1d", { resetsAt: soon })]), ok([w("Key 1d")]), {}, NOW_MS + 350),
+    ).toEqual([]);
   });
 });
 
@@ -298,7 +321,7 @@ describe("recording and replay through the plugin in the fake host", () => {
     for (const providerId of ["codex", "claude-code", "acp-antigravity"]) {
       expect(original[providerId].usage.status).toBe("ok");
       expect(
-        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.entries(), Date.now()),
+        replayDifferences(original[providerId], replayed[providerId], {}, Date.now()),
         providerId,
       ).toEqual([]);
     }
@@ -317,7 +340,7 @@ describe("recording and replay through the plugin in the fake host", () => {
     const replayed = await replayRecordings(proxy.recordings, { codex: "codex", claude: "codex" }, server);
     for (const providerId of ["codex", "claude-code"]) {
       expect(
-        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.entries(), Date.now()),
+        replayDifferences(original[providerId], replayed[providerId], {}, Date.now()),
       ).toEqual([]);
     }
   });
@@ -349,12 +372,36 @@ describe("recording and replay through the plugin in the fake host", () => {
     expect(proxy.recordErrors).toEqual(["/v1/me/status: two responses for one key differ; run again"]);
   });
 
-  it("reports a response that arrives after the recordings were checked", async () => {
+  it("refuses a request that arrives after the recordings were checked", async () => {
     const routes = { [KEYS.codex]: { status: { fixture: "codex-status.json" } } };
     const { proxy } = await record(routes, { codex: KEYS.codex });
-    await fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${KEYS.codex}` } });
+    const late = await fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${KEYS.codex}` } });
+    expect(late.status).toBe(503);
     await proxy.settled();
-    expect(proxy.recordErrors).toEqual(["/v1/me/status: a response arrived after the recordings were checked"]);
+    expect(proxy.recordErrors).toEqual(["/v1/me/status: a request arrived after the recordings were checked"]);
+  });
+
+  it.each([
+    ["null", null],
+    ["pools: null", { pools: null }],
+    ["a negative percentage", "negative"],
+    ["a share status of the wrong type", "status"],
+  ])("refuses a quota response the plugin would not accept: %s", async (_name, variant) => {
+    let body: unknown = variant;
+    if (variant === "negative" || variant === "status") {
+      const quota = loadFixture("claude-quota.json");
+      const account = quota.pools[0].accounts[0];
+      if (variant === "negative") account.modelWindows.windows[0].usedPercent = -5;
+      else account.dimensions[0].yourShare.status = 42;
+      body = quota;
+    }
+    const routes = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body } } },
+    };
+    const { proxy } = await record(routes, { claude: KEYS.claude });
+    expect(proxy.recordErrors).toHaveLength(1);
+    expect(proxy.recordErrors[0]).toMatch(/^\/v1\/me\/quota\/claude: /u);
+    expect([...proxy.recordings.keys()]).toEqual(["claude-status.json"]);
   });
 
   it("never quotes an invalid response in its refusal", async () => {

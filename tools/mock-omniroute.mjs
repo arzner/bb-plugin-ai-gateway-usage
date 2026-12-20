@@ -214,6 +214,14 @@ export function startMockOmniRoute({
       return;
     }
 
+    if (recordNames && !recording) {
+      // The recordings are being checked: nothing more reaches the gateway,
+      // and the run fails.
+      recordErrors.push(`${url}: a request arrived after the recordings were checked`);
+      respond(res, { http: 503 });
+      return;
+    }
+
     if (upstream) {
       // Forward only OmniRoute's self-service paths, built on the configured
       // origin (never resolved from the request), and only with known keys.

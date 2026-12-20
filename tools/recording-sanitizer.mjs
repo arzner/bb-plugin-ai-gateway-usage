@@ -22,10 +22,15 @@
  * - a pool dimension's share period is derived the way the adapter derives
  *   it and written to `window` (`5h`, `7d`, `1d`), its names become aliases.
  *
+ * Both the response and its sanitized form must pass the plugin's own Zod
+ * schema for the endpoint, so a recording never holds what the adapter would
+ * ignore.
+ *
  * The serialized result is refused when it still contains a key (verbatim or
  * reformatted), the gateway's host name, an e-mail address, or a token-like
  * string.
  */
+import { omniRouteQuotaResponseSchema, omniRouteStatusResponseSchema } from "../src/adapters/omniroute-schemas.ts";
 import { containsKey } from "./livecheck-scenarios.mjs";
 
 /** A refusal: the message names a field path, never a value. */
@@ -277,6 +282,22 @@ export const DIMENSION_FIELDS = obj({
   yourShare: obj({ status: listed(SHARE_STATUSES), fairShare: NUM, consumed: NUM, remaining: NUM }),
 });
 
+/** The plugin's own Zod schema for each recording schema. */
+const ADAPTER_SCHEMAS = new Map([
+  [STATUS_SCHEMA, omniRouteStatusResponseSchema],
+  [QUOTA_SCHEMA, omniRouteQuotaResponseSchema],
+]);
+
+/**
+ * Whether a sanitized /v1/me/status recording replaced a plan name: any plan
+ * that is not a listed public plan is an alias.
+ */
+export function planWasAliased(statusRecording) {
+  return (statusRecording?.accountQuotas ?? []).some(
+    (quota) => quota.plan !== undefined && quota.plan !== null && !(typeof quota.plan === "string" && PLANS.values.has(quota.plan)),
+  );
+}
+
 /** The recording schema for an OmniRoute path, or null when it is not recorded. */
 export function recordingSchema(path) {
   if (path === "/v1/me/status") return STATUS_SCHEMA;
@@ -291,12 +312,10 @@ export function recordingSchema(path) {
 /**
  * A new alias table for one run. `alias(raw, prefix)` gives every distinct
  * value one alias: strings are compared trimmed (as the adapter does), an
- * empty string stays empty, numbers get the next free number. `entries()`
- * lists the string aliases (raw -> alias) for comparing replays.
+ * empty string stays empty, numbers get the next free number.
  */
 export function createAliasTable() {
   const table = new Map();
-  const strings = new Map();
   let nextNumber = 1;
   const counters = new Map();
   return {
@@ -311,13 +330,9 @@ export function createAliasTable() {
           const n = (counters.get(prefix) ?? 0) + 1;
           counters.set(prefix, n);
           table.set(id, `${prefix}-${n}`);
-          if (typeof value === "string") strings.set(value, `${prefix}-${n}`);
         }
       }
       return table.get(id);
-    },
-    entries() {
-      return [...strings.entries()];
     },
   };
 }
@@ -367,7 +382,7 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
       case "time":
         return canonicalTime(node) ?? DROP;
       case "listed": {
-        if (typeof node !== "string") return DROP;
+        if (typeof node !== "string") refuse(path, "unexpected type");
         const canonical = spec.set.canonical(node);
         return spec.set.values.has(canonical) ? canonical : refuse(path, "unlisted value");
       }
@@ -434,8 +449,13 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
         return DROP;
     }
   };
+  const adapterSchema = ADAPTER_SCHEMAS.get(schema);
+  if (adapterSchema && !adapterSchema.safeParse(value).success) refuse("", "response does not match the plugin's schema");
   const result = walk(value, schema, "");
   const sanitized = result === DROP ? refuse("", "not a JSON object") : result;
+  if (adapterSchema && !adapterSchema.safeParse(sanitized).success) {
+    refuse("", "sanitized response does not match the plugin's schema");
+  }
   assertPublishable(JSON.stringify(sanitized), secrets, forbidden);
   return sanitized;
 }

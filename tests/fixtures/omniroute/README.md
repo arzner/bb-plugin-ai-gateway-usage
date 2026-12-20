@@ -18,9 +18,10 @@ plugin parses. Identifiers and free text always become aliases (`conn-1`,
 window and model names, units, share status) keep only values from explicit
 lists; any other value refuses the recording and names the field, never the
 value: extend the list in the recorder when a new public name appears.
-Timestamps are re-serialized. A recording that still contains a key, the
-gateway's host name, an e-mail address, or a token-like string is refused.
-The run replays the recordings through the built plugin and writes them
-only when every reading is the same (identifiers compared through their
-aliases). Review each file anyway before copying it here, and replace
+Timestamps are re-serialized. A response the plugin's own schema rejects,
+or a recording that still contains a key, the gateway's host name, an e-mail
+address, or a token-like string, is refused. The run replays the recordings
+through the built plugin and writes them only when every reading means the
+same (window ids and names that came from aliased identifiers are not
+compared). Review each file anyway before copying it here, and replace
 timestamps with the placeholders.

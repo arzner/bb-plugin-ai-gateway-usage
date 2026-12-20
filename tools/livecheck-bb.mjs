@@ -83,6 +83,7 @@ import {
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
+import { planWasAliased } from "./recording-sanitizer.mjs";
 import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
@@ -684,21 +685,27 @@ async function checkRecordings(keys, proxy, results, lines) {
   for (const provider of Object.keys(PROVIDER_IDS)) {
     if (keys[provider]) byProvider[provider] = names.get(keys[provider]);
   }
-  const nowMs = Date.now();
   const replayed = await replayRecordings(proxy.recordings, byProvider, await import("../dist/server.js"));
+  // One comparison time after the replay, for both readings.
+  const nowMs = Date.now();
   for (const { resource, result } of results) {
-    const diffs = replayDifferences(result, replayed[resource.providerId], proxy.recordingAliases.entries(), nowMs);
+    const provider = Object.keys(PROVIDER_IDS).find((name) => PROVIDER_IDS[name] === resource.providerId);
+    const status = JSON.parse(proxy.recordings.get(`${byProvider[provider]}-status.json`).content);
+    const diffs = replayDifferences(result, replayed[resource.providerId], { planAliased: planWasAliased(status) }, nowMs);
     assert.deepEqual(diffs, [], `${resource.providerId}: the recording must replay the same reading`);
     lines.push(`${resource.providerId}: recording replays the same reading`);
   }
+  // Anything that reached the proxy during the replay fails the run too.
+  await proxy.settled();
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
   publishRecordings(proxy.recordings);
   lines.push(`${proxy.recordings.size} sanitized recording(s) in ${recordDir}`);
 }
 
 /**
- * Write the recordings next to --record in a private temporary directory and
- * move them into place only when all are written; on any failure nothing is
- * left behind.
+ * Write the recordings to a private temporary directory next to --record and
+ * move that directory into place with one rename (which replaces an empty
+ * --record directory): either all recordings appear or none does.
  */
 function publishRecordings(recordings) {
   checkRecordDir(recordDir);
@@ -709,11 +716,7 @@ function publishRecordings(recordings) {
     for (const [file, { content }] of recordings) {
       writeFileSync(join(staging, file), content, { mode: 0o600, flag: "wx" });
     }
-    if (existsSync(recordDir)) {
-      for (const file of recordings.keys()) renameSync(join(staging, file), join(recordDir, file));
-    } else {
-      renameSync(staging, recordDir);
-    }
+    renameSync(staging, recordDir);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
