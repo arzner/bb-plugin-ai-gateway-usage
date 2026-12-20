@@ -113,6 +113,10 @@ if (values.keep && realMode) {
   // would later send the keys to whatever process takes over that port.
   throw new Error("--keep cannot be combined with --gateway");
 }
+/** Every key this run may handle; redacted from everything the script prints. */
+let keysInUse = Object.values(KEYS);
+const log = (...args) =>
+  console.log("[livecheck:bb]", ...args.map((arg) => redactKeys(String(arg), keysInUse)));
 const gatewayUrl = realMode ? checkGatewayUrl(values.gateway) : undefined;
 
 function isLoopback(hostname) {
@@ -128,13 +132,17 @@ function checkGatewayUrl(raw) {
   }
   if (url.username || url.password) throw new Error("--gateway must not contain credentials");
   const gatewayPort = Number(url.port || (url.protocol === "https:" ? 443 : 80));
-  if (isLoopback(url.hostname) && (LIVE_PORTS.has(gatewayPort) || [port, port + 1].includes(gatewayPort))) {
-    throw new Error("--gateway must not point at a bb on this machine");
+  // Reserved port numbers are refused whatever the host name says: names like
+  // "localhost." or a DNS alias can still resolve to this machine.
+  if (LIVE_PORTS.has(gatewayPort) || [port, port + 1].includes(gatewayPort)) {
+    throw new Error(`--gateway must not use port ${gatewayPort} (a bb on this machine)`);
+  }
+  if (isLoopback(url.hostname)) {
+    log("note: --gateway points at this machine");
   }
   return url.origin;
 }
 
-const log = (...args) => console.log("[livecheck:bb]", ...args);
 
 // Run the throwaway bb with the usual umask, so directories it creates in the
 // fake HOME (such as ~/.codex) are not group-writable: local discovery rightly
@@ -188,7 +196,8 @@ function readPrivateFile(file) {
       throw new Error(`${file}: ${current} is group- or world-writable`);
     }
   }
-  const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // O_NONBLOCK: a FIFO or device must not block before its type is checked.
+  const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     const mode = stat.mode & 0o7777;
@@ -203,11 +212,18 @@ function readPrivateFile(file) {
 
 /** Parse the keys file without echoing its values. */
 function readKeysFile(file) {
+  // Strict on purpose: a value is one bare token, so the key the check guards
+  // is exactly the key the plugin sends (no quotes, inline comments, or spaces).
   const keys = {};
-  for (const line of readPrivateFile(file).split(/\r?\n/u)) {
-    if (line.trimStart().startsWith("#")) continue;
-    const match = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/u.exec(line);
-    if (match) keys[match[1]] = match[2].replace(/^(["'])(.*)\1$/u, "$2");
+  const lines = readPrivateFile(file).split(/\r?\n/u);
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const match = /^([A-Z_][A-Z0-9_]*)=([A-Za-z0-9._~+/=-]{8,512})$/u.exec(trimmed);
+    if (!match) {
+      throw new Error(`${file}:${index + 1}: use NAME=value with a bare value (no quotes, spaces, or comments)`);
+    }
+    keys[match[1]] = match[2];
   }
   const known = {
     codex: keys.OMNIROUTE_API_KEY || undefined,
@@ -227,8 +243,6 @@ function readKeysFile(file) {
 const base = `http://127.0.0.1:${port}`;
 let bb = null;
 let work = null;
-/** Every key this run may handle; redacted from all diagnostics. */
-let keysInUse = Object.values(KEYS);
 
 /** Variables that could point bb or its providers at real accounts or config. */
 const ISOLATED_ENV = /^(BB_|CODEX_|CLAUDE_|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_|OMNIROUTE_|XDG_CONFIG_|XDG_DATA_|XDG_STATE_)/u;
@@ -339,15 +353,27 @@ function alive(pid) {
   }
 }
 
+/** True while anything of this run's bb is left: the launcher, its process group, or a listener. */
+async function bbRemains() {
+  let group = false;
+  try {
+    process.kill(-bb.pid, 0);
+    group = true;
+  } catch {}
+  return alive(bb.pid) || group || (await portInUse(port)) || (await portInUse(port + 1));
+}
+
 let shutdownPromise = null;
 /**
  * Stop bb and delete the run's files. Idempotent: every exit path, including
- * signals, awaits the same promise. The fake HOME (which may hold keys) is
- * always deleted; the data directory stays only if bb could not be stopped.
+ * signals, awaits the same promise. Stops the whole process group even when
+ * the launcher is already gone, and deletes the data directory only once the
+ * server and host daemon ports are free. The fake HOME (which may hold keys)
+ * is always deleted. Resolves to true when everything stopped.
  */
 function shutdown() {
   shutdownPromise ??= (async () => {
-    if (!bb) return;
+    if (!bb) return true;
     try {
       execFileSync(process.execPath, [join(bb.app, "dist", "bb-app.js"), "stop", "--data-dir", bb.dataDir], {
         stdio: "ignore",
@@ -356,18 +382,19 @@ function shutdown() {
       });
     } catch {}
     for (const signal of ["SIGTERM", "SIGKILL"]) {
-      if (!alive(bb.pid)) break;
+      if (!(await bbRemains())) break;
       try {
         process.kill(-bb.pid, signal);
       } catch {}
-      for (let i = 0; i < 20 && alive(bb.pid); i += 1) await sleep(500);
+      for (let i = 0; i < 20 && (await bbRemains()); i += 1) await sleep(500);
     }
     rmSync(bb.home, { recursive: true, force: true });
-    if (alive(bb.pid)) {
-      log(`bb (pid ${bb.pid}) did not stop; its data stays in ${work}`);
-    } else {
-      rmSync(work, { recursive: true, force: true });
+    if (await bbRemains()) {
+      console.error(`[livecheck:bb] bb did not stop (ports ${port}/${port + 1}); its data stays in ${work}`);
+      return false;
     }
+    rmSync(work, { recursive: true, force: true });
+    return true;
   })();
   return shutdownPromise;
 }
@@ -457,7 +484,7 @@ function summary(lines) {
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(
       process.env.GITHUB_STEP_SUMMARY,
-      ["### Live check on a throwaway bb", "", ...lines.map((line) => `- ${line}`), ""].join("\n"),
+      redactKeys(["### Live check on a throwaway bb", "", ...lines.map((line) => `- ${line}`), ""].join("\n"), keysInUse),
     );
   }
 }
@@ -557,8 +584,12 @@ async function checkRealGateway(keys, proxy, recordDir) {
   lines.push(`no key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${proxy.requests.length} gateway requests)`);
   if (recordDir) {
     if (proxy.recordErrors.length > 0) throw new Error(`recording failed: ${proxy.recordErrors[0]}`);
-    const statusRecordings = new Set(proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.key));
-    assert.equal(statusRecordings.size, secrets.length, "every key must have a recorded /v1/me/status response");
+    const statusRecordings = [...new Set(proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.key))].sort();
+    assert.deepEqual(
+      statusRecordings,
+      secrets.map((_, index) => `key${index + 1}`).sort(),
+      "every key must have exactly one recorded /v1/me/status response",
+    );
     lines.push(`recorded ${proxy.recorded.length} sanitized response(s) into ${recordDir}`);
   }
   summary(lines);
@@ -609,6 +640,7 @@ try {
   log("plugin installed from", ROOT);
   if (realMode) await checkRealGateway(keys, gateway, recordDir);
   else await checkTestGateway(gateway);
+  if (bb.exited !== null) throw new Error(`the bb launcher exited unexpectedly (${bb.exited})`);
   log("OK");
 } catch (error) {
   failed = true;
@@ -620,8 +652,8 @@ try {
 } finally {
   if (values.keep && bb && !exiting) {
     log(`bb is still running on ${base}; stop it with: node ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
-  } else {
-    await shutdown();
+  } else if (!(await shutdown())) {
+    failed = true;
   }
   await gateway?.close();
 }

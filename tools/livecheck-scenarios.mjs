@@ -119,18 +119,28 @@ export function verifyKeyFileTarget(result, target) {
   }
 }
 
-/** Replace every given key in `text` so diagnostics never print one. */
+/** Letters and digits only, lower case: catches keys the plugin reformatted. */
+const normalize = (text) => String(text).toLowerCase().replace(/[^a-z0-9]+/gu, "");
+
+/** True when `text` contains a key verbatim or reformatted (case, separators). */
+export function containsKey(text, keys = Object.values(KEYS)) {
+  const flat = normalize(text);
+  return keys.some((key) => key && (String(text).includes(key) || flat.includes(normalize(key))));
+}
+
+/**
+ * Make text safe to print: replace verbatim keys, and withhold the whole text
+ * when a key is still present in another form.
+ */
 export function redactKeys(text, keys = Object.values(KEYS)) {
   let out = String(text);
   for (const key of keys) {
     if (key) out = out.replaceAll(key, "<redacted key>");
   }
-  return out;
+  return containsKey(out, keys) ? "<withheld: the text contains a key>" : out;
 }
 
-/** Throw if any key appears in the given text. The message never contains it. */
+/** Throw if any key appears in the given text, verbatim or reformatted. The message never contains it. */
 export function assertNoKeys(text, keys = Object.values(KEYS), where = "output or logs") {
-  for (const key of keys) {
-    if (key && text.includes(key)) throw new Error(`a key leaked into ${where}`);
-  }
+  if (containsKey(text, keys)) throw new Error(`a key leaked into ${where}`);
 }
