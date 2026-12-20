@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import type { GatewayAdapterRegistry } from "./adapters/registry.js";
 import type { GatewayKeyTarget, GatewayUsageResult } from "./adapters/types.js";
+import { KEY_ECHO_MESSAGE, readingShowsKey } from "./security/key-echo.js";
 import type { UsageResource } from "./contract.js";
 
 type PluginKvStorage = BbPluginApi["storage"]["kv"];
@@ -178,6 +179,20 @@ function raceWithSignal<T>(
       },
     );
   });
+}
+
+function keyEchoResult(): GatewayUsageResult {
+  return {
+    accountKey: null,
+    observedAt: null,
+    usage: {
+      status: "error",
+      plan: null,
+      accountEmail: null,
+      planLabel: null,
+      message: KEY_ECHO_MESSAGE,
+    },
+  };
 }
 
 export class UsageService {
@@ -440,7 +455,31 @@ export class UsageService {
     };
   }
 
+  /**
+   * A reading, checked against the keys configured now: one cached or fetched
+   * before a key was added or rotated must not show it either.
+   */
   async getResource(
+    input: {
+      resourceId: string;
+      refresh: boolean;
+    },
+    callerSignal?: AbortSignal,
+  ): Promise<GatewayUsageResult> {
+    const result = await this.getResourceUnchecked(input, callerSignal);
+    if (!readingShowsKey(result, this.currentKeys())) {
+      return result;
+    }
+    this.cache.delete(input.resourceId);
+    // Keep the time of the last successful reading, as the next error would.
+    return { ...keyEchoResult(), observedAt: result.observedAt };
+  }
+
+  private currentKeys(): string[] {
+    return this.getConfig().targets.map((target) => target.apiKey);
+  }
+
+  private async getResourceUnchecked(
     input: {
       resourceId: string;
       refresh: boolean;
@@ -505,12 +544,20 @@ export class UsageService {
     const controller = new AbortController();
     const fetchPromise = (async (): Promise<GatewayUsageResult> => {
       try {
-        const result = await adapter.collect(target, {
+        const collected = await adapter.collect(target, {
+          knownKeys: this.getConfig().targets.map((t) => t.apiKey),
           refresh: input.refresh,
           signal: controller.signal,
           nowMs: this.now(),
           now: this.now,
         });
+
+        // Checked again against the keys configured now (one may have been
+        // added or rotated during the request), before anything is cached or
+        // counted as a successful observation, whoever is still waiting.
+        const result = readingShowsKey(collected, this.currentKeys())
+          ? keyEchoResult()
+          : collected;
 
         const completedAtMs = this.now();
         const currentBinding = this.targetBindings.get(logicalId);

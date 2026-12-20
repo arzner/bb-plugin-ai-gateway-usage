@@ -9,6 +9,12 @@ import {
   type OmniRouteQuotaResponse,
   type OmniRouteStatusResponse,
 } from "./omniroute-schemas.js";
+import {
+  containsKeyFragment,
+  KEY_ECHO_MESSAGE,
+  readingShowsKey,
+  textContainsKey,
+} from "../security/key-echo.js";
 import type {
   GatewayCollectOptions,
   GatewayKeyTarget,
@@ -157,14 +163,96 @@ function titleCaseToken(token: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
+/**
+ * True when a parsed gateway response carries one of the keys in a string
+ * value or in a quota window name (the only object keys that come from the
+ * gateway; the schema's own field names are never compared). Account plans
+ * are skipped: `formatPlanName` drops them and the reading falls back to the
+ * spend label.
+ */
+function gatewayDataContainsKey(
+  value: unknown,
+  keys: readonly string[],
+  context: { inAccount?: boolean; dynamicNames?: boolean } = {},
+): boolean {
+  if (typeof value === "string") {
+    return textContainsKey(value, keys);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => gatewayDataContainsKey(item, keys, { inAccount: context.inAccount }));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(([name, item]) => {
+      if (context.dynamicNames && textContainsKey(name, keys)) {
+        return true;
+      }
+      if (context.inAccount && name === "plan") {
+        return false;
+      }
+      return gatewayDataContainsKey(item, keys, {
+        inAccount: context.inAccount || name === "accountQuotas",
+        dynamicNames: name === "quotas",
+      });
+    });
+  }
+  return false;
+}
+
+const PLAN_MAX_LENGTH = 40;
+const PLAN_ALLOWED = /^[A-Za-z0-9 ._+-]+$/u;
+const PLAN_MAX_TOKEN_LENGTH = 24;
+const PLAN_MIXED_TOKEN_LENGTH = 12;
+function isTokenLike(plan: string): boolean {
+  // `sk-` at the start of any token, also after a prefix (`default_ sk-…`).
+  if (/(?:^|[ ._+-])sk[-_.]/iu.test(plan)) {
+    return true;
+  }
+  return plan.split(/[ ._+-]+/u).some(
+    (token) =>
+      token.length > PLAN_MAX_TOKEN_LENGTH ||
+      (token.length >= PLAN_MIXED_TOKEN_LENGTH &&
+        /[a-z]/iu.test(token) &&
+        /\d/u.test(token)),
+  );
+}
+
+/**
+ * True when a gateway-provided plan value is safe to show: short, plain
+ * characters, not token-like (`sk-…`, long or long mixed letter/digit
+ * fragments), and carrying no key (raw value and the name left after
+ * removing known prefixes) or 8+ character run of one (the name shown).
+ */
+function isDisplayablePlan(
+  raw: string,
+  cleaned: string,
+  keys: readonly string[],
+): boolean {
+  if (raw.length > PLAN_MAX_LENGTH || !PLAN_ALLOWED.test(raw)) {
+    return false;
+  }
+  return (
+    [raw, cleaned].every((value) => !isTokenLike(value) && !textContainsKey(value, keys)) &&
+    !containsKeyFragment(cleaned, keys)
+  );
+}
+
+/**
+ * Format the gateway's plan value for the badge. Values that contain or look
+ * like a key are dropped (`null`), so the label falls back to the spend only.
+ */
 export function formatPlanName(
   rawPlan: OmniRoutePlanValue | undefined,
+  keys: readonly string[] = [],
 ): string | null {
   if (rawPlan === null || rawPlan === undefined || typeof rawPlan === "boolean") {
     return null;
   }
   if (typeof rawPlan === "number") {
-    return Number.isFinite(rawPlan) ? String(rawPlan) : null;
+    if (!Number.isFinite(rawPlan)) {
+      return null;
+    }
+    const text = String(rawPlan);
+    return isDisplayablePlan(text, text, keys) ? text : null;
   }
   const trimmed = rawPlan.trim();
   if (trimmed.length === 0) {
@@ -176,6 +264,9 @@ export function formatPlanName(
     /^(?:claude|anthropic|codex|openai|agy|antigravity)[_-]+/iu,
     "",
   );
+  if (!isDisplayablePlan(trimmed, cleaned, keys)) {
+    return null;
+  }
   const parts = cleaned
     .split(/[_\-\s]+/u)
     .map((part) => titleCaseToken(part))
@@ -243,8 +334,9 @@ export function formatWeeklySpend(spend: WeeklySpend): string {
 export function formatPlanLabel(
   rawPlan: OmniRoutePlanValue | undefined,
   weeklySpend: WeeklySpend | null,
+  keys: readonly string[] = [],
 ): string | null {
-  const plan = formatPlanName(rawPlan);
+  const plan = formatPlanName(rawPlan, keys);
   const spend =
     weeklySpend !== null
       ? `7d ${formatWeeklySpend(weeklySpend)}`
@@ -1721,6 +1813,8 @@ function errorResult(
   };
 }
 
+
+
 function resolveObservedAt(
   primaryAccount: OmniRouteAccountQuota | null,
   completedNowMs: number,
@@ -1755,7 +1849,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     options: GatewayCollectOptions,
   ): Promise<GatewayUsageResult> {
     try {
-      return await this.collectReading(target, options);
+      const result = await this.collectReading(target, options);
+      // A key re-assembled from several gateway fields only shows after
+      // formatting: check what would be displayed as well.
+      return readingShowsKey(result, [target.apiKey, ...(options.knownKeys ?? [])])
+        ? errorResult(KEY_ECHO_MESSAGE)
+        : result;
     } catch (error) {
       if (error instanceof InvalidReadingError) {
         return errorResult(
@@ -1842,6 +1941,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     }
 
     const status = parsedStatus.data;
+    // Every configured key, checked locally only: gateway-provided text that
+    // carries one of them (even reformatted) is never shown or cached.
+    const keys = [target.apiKey, ...(options.knownKeys ?? [])];
+    if (gatewayDataContainsKey(status, keys)) {
+      return errorResult(KEY_ECHO_MESSAGE);
+    }
     const expectedProvider = canonicalizeProvider(
       target.gatewayProviderHint ?? target.providerId,
     );
@@ -1853,7 +1958,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
             (account) => canonicalizeProvider(account.provider) === expectedProvider,
           ).length ?? 0);
     const weeklySpend = extractWeeklySpend(status);
-    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend);
+    const planLabel = formatPlanLabel(primaryAccount?.plan, weeklySpend, keys);
 
     let quotaEnrichment: QuotaEnrichmentResult = { kind: "disabled" };
     if (expectedProvider === "claude" || expectedProvider === "codex") {
@@ -1862,6 +1967,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
         expectedProvider,
         options.signal,
       );
+      if (
+        quotaEnrichment.kind === "ok" &&
+        gatewayDataContainsKey(quotaEnrichment.data, keys)
+      ) {
+        return errorResult(KEY_ECHO_MESSAGE, planLabel);
+      }
     }
 
     // Use post-fetch timestamp so resetsAt values that elapsed during the HTTP

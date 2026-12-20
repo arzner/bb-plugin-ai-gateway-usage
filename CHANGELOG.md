@@ -2,6 +2,10 @@
 
 Each release notes the BB version it was verified against.
 
+## Unreleased
+
+- Never show a configured key (of any target) through gateway-provided text: a plan that carries a key (verbatim or reformatted, also after its `default_`/provider prefix, or an 8+ character run of it in the shown name) or looks like a token is dropped and the badge falls back to the 7d spend; any other gateway value that carries one, or a displayed text that does after formatting (also in cached readings, against the keys configured now), withholds the reading with an error (#10).
+
 ## 0.1.1 (bb 0.52.0)
 
 - Marketplace screenshots (`bbMarketplace.screenshots`, 1440x900): the Provider usage card with Codex and Claude Code readings through the gateway (the list scrolls on to Antigravity), the Claude Code tab with Quota Share slices and the key's 7d spend, failed readings shown as such (never as `0%`), and the plugin's settings with masked keys.
