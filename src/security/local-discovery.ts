@@ -21,7 +21,12 @@ export interface ReadLocalFileOptions {
 }
 
 export type LocalFileReadResult =
-  | { ok: true; content: string }
+  | {
+      ok: true;
+      content: string;
+      /** Permission bits of the opened file (checked on the descriptor). */
+      mode: number;
+    }
   | {
       ok: false;
       reason:
@@ -549,6 +554,7 @@ export function readRestrictedLocalFile(
     return {
       ok: true,
       content,
+      mode: fdStat.mode & 0o7777,
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -986,6 +992,8 @@ export interface ParsedClaudeSettings {
   inlineKeys: string[];
   /** `apiKeyHelper`, the command whose output Claude Code sends as its key. */
   apiKeyHelper?: string;
+  /** Names of all variables in `env` (they apply to `apiKeyHelper` too). */
+  envNames: string[];
   invalid: boolean;
 }
 
@@ -995,7 +1003,7 @@ export interface ParsedClaudeSettings {
  * whole file invalid (fail closed).
  */
 export function parseClaudeSettings(content: string): ParsedClaudeSettings {
-  const invalid: ParsedClaudeSettings = { inlineKeys: [], invalid: true };
+  const invalid: ParsedClaudeSettings = { inlineKeys: [], envNames: [], invalid: true };
   let parsed: unknown;
   try {
     parsed = JSON.parse(content.replace(/^\uFEFF/u, ""));
@@ -1006,7 +1014,7 @@ export function parseClaudeSettings(content: string): ParsedClaudeSettings {
     return invalid;
   }
   const settings = parsed as Record<string, unknown>;
-  const result: ParsedClaudeSettings = { inlineKeys: [], invalid: false };
+  const result: ParsedClaudeSettings = { inlineKeys: [], envNames: [], invalid: false };
   if (Object.hasOwn(settings, "apiKeyHelper")) {
     if (typeof settings.apiKeyHelper !== "string") {
       return invalid;
@@ -1021,6 +1029,7 @@ export function parseClaudeSettings(content: string): ParsedClaudeSettings {
     return invalid;
   }
   const envRecord = env as Record<string, unknown>;
+  result.envNames = Object.keys(envRecord);
   for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
     if (!Object.hasOwn(envRecord, name)) {
       continue;
@@ -1072,14 +1081,27 @@ function isKeyFileReaderCommand(command: string, homeDir: string): boolean {
   const bin = "(?:/usr/bin/|/bin/)?";
   const newlines = `(?:"\\\\r\\\\n"|'\\\\r\\\\n'|"\\\\n"|'\\\\n'|"\\\\n\\\\r"|'\\\\n\\\\r')`;
   const reader = new RegExp(
-    `^(?:exec\\s+)?(?:${bin}cat\\s+${keyPath}|${bin}tr\\s+-d\\s+${newlines}\\s*<\\s*${keyPath})$`,
+    `^(?:exec[ \\t]+)?(?:${bin}cat[ \\t]+${keyPath}|${bin}tr[ \\t]+-d[ \\t]+${newlines}[ \\t]*<[ \\t]*${keyPath})$`,
     "u",
   );
-  return reader.test(command.trim());
+  return reader.test(command.replace(/^[ \t]+|[ \t]+$/gu, ""));
 }
 
-const SHEBANG = /^#!(?:\/bin\/(?:ba)?sh|\/usr\/bin\/env\s+(?:ba)?sh)$/u;
-const SET_LINE = /^set(?:\s+-[eufo]+(?:\s+pipefail)?)+$/u;
+const SHEBANG = /^#!(?:\/bin\/(?:ba)?sh|\/usr\/bin\/env[ \t]+(?:ba)?sh)$/u;
+/** `set` lines that print nothing (a bare `set -o` would list every option). */
+const SILENT_SET_LINES = new Set([
+  "set -e",
+  "set -u",
+  "set -eu",
+  "set -ue",
+  "set -e -u",
+  "set -eo pipefail",
+  "set -euo pipefail",
+  "set -ueo pipefail",
+  "set -o pipefail",
+  "set -o errexit",
+  "set -o nounset",
+]);
 
 /**
  * True when a helper script does nothing but print the key file: a shell
@@ -1088,6 +1110,11 @@ const SET_LINE = /^set(?:\s+-[eufo]+(?:\s+pipefail)?)+$/u;
  */
 function isKeyFileReaderScript(content: string, homeDir: string): boolean {
   const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  // Lines only: a carriage return or any other control character elsewhere
+  // could hide or split a command.
+  if (lines.some((line) => /[\u0000-\u0008\u000B-\u001F\u007F]/u.test(line.replace(/\t/gu, " ")))) {
+    return false;
+  }
   if (!SHEBANG.test((lines[0] ?? "").trim())) {
     return false;
   }
@@ -1097,7 +1124,7 @@ function isKeyFileReaderScript(content: string, homeDir: string): boolean {
     if (line.length === 0 || line.startsWith("#")) {
       continue;
     }
-    if (SET_LINE.test(line)) {
+    if (SILENT_SET_LINES.has(line.replace(/[ \t]+/gu, " "))) {
       continue;
     }
     if (!isKeyFileReaderCommand(line, homeDir)) {
@@ -1118,9 +1145,17 @@ function isKeyFileReaderScript(content: string, homeDir: string): boolean {
  *   checks, never executed);
  * - anything else, or no discovered key, cannot be verified.
  */
+/**
+ * Variables that change what a helper command reads or runs: `settings.json`
+ * `env` also applies to `apiKeyHelper`, so with any of them set the helper
+ * cannot be verified without running it.
+ */
+const HELPER_ENV_OVERRIDES = new Set(["HOME", "PATH", "ENV", "BASH_ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS"]);
+
 function resolveClaudeKeyBinding(
   settings: ParsedClaudeSettings,
   claudeKey: string | undefined,
+  claudeKeyFileIsBare: boolean,
   homeDir: string,
   expectedUid: number | undefined,
 ): ClaudeKeyBinding {
@@ -1131,7 +1166,13 @@ function resolveClaudeKeyBinding(
     return settings.inlineKeys.every((key) => key === claudeKey) ? "bound" : "other_key";
   }
   const helper = settings.apiKeyHelper?.trim();
-  if (!helper) {
+  if (
+    !helper ||
+    // The helper prints the file as it is: only a file holding exactly the
+    // key (plus a line break) prints the key the plugin read from it.
+    !claudeKeyFileIsBare ||
+    settings.envNames.some((name) => HELPER_ENV_OVERRIDES.has(name) || name.startsWith("BASH_FUNC_"))
+  ) {
     return "unknown";
   }
   if (isKeyFileReaderCommand(helper, homeDir)) {
@@ -1151,7 +1192,10 @@ function resolveClaudeKeyBinding(
     rejectGroupWorldWritable: true,
     expectedUid,
   });
-  return script.ok && isKeyFileReaderScript(script.content, homeDir) ? "bound" : "unknown";
+  // Claude Code runs the script itself, so it must be executable by its owner.
+  return script.ok && (script.mode & 0o100) !== 0 && isKeyFileReaderScript(script.content, homeDir)
+    ? "bound"
+    : "unknown";
 }
 
 /**
@@ -1229,6 +1273,7 @@ export function discoverLocalOmniRoute(
     );
   }
 
+  let claudeKeyFileIsBare = false;
   const claudeKeyPath = path.join(homeDir, ".config", "bb", "omniroute-claude.key");
   const claudeKeyFile = readRestrictedLocalFile(claudeKeyPath, {
     requireStrictPermissions: true,
@@ -1236,6 +1281,9 @@ export function discoverLocalOmniRoute(
   });
   if (claudeKeyFile.ok) {
     claudeKey = parseRawKeyFile(claudeKeyFile.content);
+    claudeKeyFileIsBare =
+      claudeKey !== undefined && /^[^\r\n]+(?:\r?\n)?$/u.test(claudeKeyFile.content) &&
+      claudeKeyFile.content.replace(/\r?\n$/u, "") === claudeKey;
     if (claudeKey === undefined) {
       warnings.push(
         "Ignored ~/.config/bb/omniroute-claude.key: it must contain exactly one bare key (no NAME=value lines or quotes).",
@@ -1270,7 +1318,7 @@ export function discoverLocalOmniRoute(
   }
 
   // Claude Code may get its gateway from settings.json instead of the runtime env.
-  let claudeSettings: ParsedClaudeSettings = { inlineKeys: [], invalid: false };
+  let claudeSettings: ParsedClaudeSettings = { inlineKeys: [], envNames: [], invalid: false };
   let claudeSettingsInvalid = false;
   const claudeSettingsPath = resolveClaudeSettingsPath(options, homeDir);
   if (claudeSettingsPath === null) {
@@ -1299,7 +1347,7 @@ export function discoverLocalOmniRoute(
   const claudeBinding: ClaudeKeyBinding =
     claudeSettingsInvalid
       ? "unknown"
-      : resolveClaudeKeyBinding(claudeSettings, claudeKey, homeDir, expectedUid);
+      : resolveClaudeKeyBinding(claudeSettings, claudeKey, claudeKeyFileIsBare, homeDir, expectedUid);
   if (claudeKey !== undefined && claudeBinding === "other_key") {
     warnings.push(
       "Claude Code settings.json sends a different key than ~/.config/bb/omniroute-claude.key, so the discovered Claude key is not used.",

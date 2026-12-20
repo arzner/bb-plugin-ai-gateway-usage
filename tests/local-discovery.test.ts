@@ -87,10 +87,10 @@ describe("readRestrictedLocalFile", () => {
     fs.chmodSync(file400, 0o400);
 
     const res600 = readRestrictedLocalFile(file600, { requireStrictPermissions: true });
-    expect(res600).toEqual({ ok: true, content: "sk-test-600\n" });
+    expect(res600).toEqual({ ok: true, content: "sk-test-600\n", mode: 0o600 });
 
     const res400 = readRestrictedLocalFile(file400, { requireStrictPermissions: true });
-    expect(res400).toEqual({ ok: true, content: "sk-test-400\n" });
+    expect(res400).toEqual({ ok: true, content: "sk-test-400\n", mode: 0o400 });
   });
 
   it("rejects files permissive beyond 0600 (e.g. 0644, 0640, 0604)", () => {
@@ -296,7 +296,7 @@ describe("readRestrictedLocalFile", () => {
     const resNested = readRestrictedLocalFile(nestedSecret, {
       requireStrictPermissions: true,
     });
-    expect(resNested).toEqual({ ok: true, content: "sk-nested\n" });
+    expect(resNested).toMatchObject({ ok: true, content: "sk-nested\n" });
 
     // Restore permissions so temp cleanup succeeds cleanly
     fs.chmodSync(stickyDir, 0o700);
