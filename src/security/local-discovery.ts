@@ -1195,6 +1195,9 @@ function resolveClaudeKeyBinding(
   }
   if (
     !/^(?:\/|~\/)/u.test(helper) ||
+    // A trailing slash names a directory for the shell; path resolution here
+    // would drop it and read the file instead.
+    helper.endsWith("/") ||
     !SHELL_LITERAL_PATH.test(helper) ||
     hasRelativeTraversalSegments(helper)
   ) {

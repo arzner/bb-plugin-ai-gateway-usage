@@ -302,13 +302,31 @@ describe("Claude Code gateway URL from settings.json", () => {
     const bound = (host: HostOptions, prefix?: string) =>
       discoverLocalOmniRoute({ homeDir: makeHost({ claudeKey: "sk-claude", ...host }, prefix) })
         .claudeKeyUrl.baseUrl === GW;
-    // A glob in the helper path.
+    // A glob in the helper path, with a file of that literal name next to the
+    // one the glob would match.
+    const globHome = makeHost({
+      claudeKey: "sk-claude",
+      claudeSettings: { apiKeyHelper: "~/.local/libexec/claude-ke[y]", env },
+      helperScript: HELPER_READING_KEY_FILE,
+    });
+    fs.writeFileSync(path.join(globHome, ".local", "libexec", "claude-ke[y]"), HELPER_READING_KEY_FILE, {
+      mode: 0o700,
+    });
+    expect(discoverLocalOmniRoute({ homeDir: globHome }).claudeKeyUrl.baseUrl).toBeUndefined();
+    // A trailing slash: the shell would not run the script.
     expect(
       bound({
-        claudeSettings: { apiKeyHelper: "~/.local/libexec/claude-ke[y]", env },
+        claudeSettings: { apiKeyHelper: "~/.local/libexec/claude-key/", env },
         helperScript: HELPER_READING_KEY_FILE,
       }),
     ).toBe(false);
+    const slashHome = makeHost({ claudeKey: "sk-claude", helperScript: HELPER_READING_KEY_FILE });
+    fs.writeFileSync(
+      path.join(slashHome, ".claude", "settings.json"),
+      JSON.stringify({ apiKeyHelper: `${path.join(slashHome, ".local", "libexec", "claude-key")}/`, env }),
+      { mode: 0o600 },
+    );
+    expect(discoverLocalOmniRoute({ homeDir: slashHome }).claudeKeyUrl.baseUrl).toBeUndefined();
     // A home directory with glob characters.
     expect(
       bound({ claudeSettings: { apiKeyHelper: "cat $HOME/.config/bb/omniroute-claude.key", env } }, "account[1]-"),
