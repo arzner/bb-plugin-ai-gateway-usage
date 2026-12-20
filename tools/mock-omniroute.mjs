@@ -59,19 +59,51 @@ export function isSelfServicePath(path) {
   return path === "/v1/me/status" || /^\/v1\/me\/quota\/[a-z]+$/u.test(path);
 }
 
+/** Largest upstream body the proxy reads, the same limit as the adapter's. */
+export const MAX_PROXY_BODY_BYTES = 1024 * 1024;
+
+/** Read a response body, cancelling the stream once it exceeds `limit` bytes. */
+async function readLimited(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new Error("upstream response too large");
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 // ---------------------------------------------------------------------------
 
 /**
  * Start the test gateway on 127.0.0.1 (ephemeral port unless `port` is set).
- * Returns { baseUrl, requests, rejected, close }.
+ * Every fixture named in `routes` is loaded up front, so a missing or broken
+ * fixture fails before anything else starts. Returns { baseUrl, requests,
+ * rejected, served, errors, close }: `served` holds the keys whose
+ * /v1/me/status succeeded upstream (proxy mode), `errors` any handler failure.
  */
 export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port = 0 } = {}) {
+  for (const route of Object.values(routes)) {
+    for (const reply of [route.status, ...Object.values(route.quota ?? {})]) {
+      if (reply?.fixture) loadFixture(reply.fixture);
+    }
+  }
   const requests = [];
   const rejected = [];
+  const errors = [];
+  const served = new Set();
   const allowedKeys = new Set(secrets);
   const upstreamOrigin = upstream ? new URL(upstream).origin : undefined;
 
-  const server = http.createServer(async (req, res) => {
+  const handle = async (req, res) => {
     const url = req.url ?? "/";
     const key = bearer(req);
     requests.push({ method: req.method, url });
@@ -102,7 +134,7 @@ export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port =
           redirect: "manual",
           signal: AbortSignal.timeout(20_000),
         });
-        body = await upstreamRes.text();
+        body = await readLimited(upstreamRes, MAX_PROXY_BODY_BYTES);
       } catch {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "upstream unavailable" }));
@@ -112,6 +144,7 @@ export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port =
         "content-type": upstreamRes.headers.get("content-type") ?? "application/json",
       });
       res.end(body);
+      if (url === "/v1/me/status" && upstreamRes.status === 200) served.add(key);
       return;
     }
 
@@ -130,6 +163,15 @@ export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port =
       return;
     }
     respond(res, { http: 404 });
+  };
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((error) => {
+      // Surface the failure to the run instead of escaping the handler.
+      errors.push(error instanceof Error ? error.message : String(error));
+      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "test gateway failure" }));
+    });
   });
 
   return new Promise((resolve, reject) => {
@@ -140,6 +182,8 @@ export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port =
         baseUrl: `http://127.0.0.1:${address.port}`,
         requests,
         rejected,
+        served,
+        errors,
         close: () =>
           new Promise((done) => {
             server.closeAllConnections?.();

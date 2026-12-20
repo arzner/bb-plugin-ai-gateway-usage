@@ -179,13 +179,21 @@ function findBbApp(version) {
  */
 function readPrivateFile(file) {
   const absolute = resolve(file);
+  const parts = absolute.split(sep).filter(Boolean).slice(0, -1);
   let current = sep;
-  for (const part of absolute.split(sep).filter(Boolean).slice(0, -1)) {
+  for (const [index, part] of parts.entries()) {
     current = join(current, part);
     const stat = lstatSync(current);
     if (stat.isSymbolicLink()) throw new Error(`${file}: ${current} is a symlink`);
+    // The same rules as the plugin's key file reader (readRestrictedLocalFile).
+    if (stat.uid !== 0 && stat.uid !== process.getuid()) {
+      throw new Error(`${file}: ${current} is owned by another user`);
+    }
     if ((stat.mode & 0o1000) === 0 && (stat.mode & 0o022) !== 0) {
       throw new Error(`${file}: ${current} is group- or world-writable`);
+    }
+    if (index === parts.length - 1 && (stat.mode & 0o002) !== 0) {
+      throw new Error(`${file}: keep the keys file in a private directory, not directly in world-writable ${current}`);
     }
   }
   // O_NONBLOCK: a FIFO or device must not block before its type is checked.
@@ -546,6 +554,7 @@ async function checkTestGateway(gateway) {
     check(lines, `${target.id} (key file)`, byId.get(target.id), (result) => verifyKeyFileTarget(result, target));
   }
 
+  if (gateway.errors.length > 0) throw new Error(`the test gateway failed: ${gateway.errors[0]}`);
   const logFiles = await checkNoLeaks(Object.values(KEYS));
   lines.push(
     `no test key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${gateway.requests.length} gateway requests)`,
@@ -575,6 +584,12 @@ async function checkRealGateway(keys, proxy) {
   const logFiles = await checkNoLeaks(secrets);
   lines.push(`no key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${proxy.requests.length} gateway requests)`);
   if (proxy.rejected.length > 0) throw new Error(`the proxy refused a request: ${proxy.rejected[0]}`);
+  if (proxy.errors.length > 0) throw new Error(`the proxy failed: ${proxy.errors[0]}`);
+  // Each key in the file must itself have read /v1/me/status successfully:
+  // a resource that is "ok" with another provider's key proves nothing.
+  const served = [...proxy.served].map((key) => secrets.indexOf(key)).sort();
+  const expectedKeys = [...new Set(secrets)].map((key) => secrets.indexOf(key)).sort();
+  assert.deepEqual(served, expectedKeys, "every key in --keys-file must itself read /v1/me/status successfully");
   summary(lines);
 }
 

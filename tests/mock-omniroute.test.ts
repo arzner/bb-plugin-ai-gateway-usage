@@ -54,6 +54,35 @@ describe("real-gateway proxy", () => {
     }
   });
 
+  it("records which keys read /v1/me/status and caps the body size", async () => {
+    const big = "x".repeat(1024 * 1024 + 10);
+    const upstream = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(req.url === "/v1/me/quota/codex" ? big : "{}");
+    });
+    const proxy = await startMockOmniRoute({
+      upstream: await listen(upstream),
+      secrets: ["sk-key-a-00000001", "sk-key-b-00000002"],
+    });
+    try {
+      const get = (path: string, key: string) =>
+        fetch(`${proxy.baseUrl}${path}`, { headers: { authorization: `Bearer ${key}` } });
+      await (await get("/v1/me/status", "sk-key-a-00000001")).text();
+      await (await get("/v1/me/quota/codex", "sk-key-b-00000002")).text();
+      expect([...proxy.served]).toEqual(["sk-key-a-00000001"]);
+      expect((await get("/v1/me/quota/codex", "sk-key-a-00000001")).status).toBe(502);
+    } finally {
+      await proxy.close();
+      await new Promise<void>((done) => upstream.close(() => done()));
+    }
+  });
+
+  it("fails up front when a route names a missing fixture", () => {
+    expect(() =>
+      startMockOmniRoute({ routes: { "sk-x-00000001": { status: { fixture: "missing.json" } } } }),
+    ).toThrow(/ENOENT/u);
+  });
+
   it("recognizes exactly the self-service paths", () => {
     expect(isSelfServicePath("/v1/me/status")).toBe(true);
     expect(isSelfServicePath("/v1/me/quota/claude")).toBe(true);
