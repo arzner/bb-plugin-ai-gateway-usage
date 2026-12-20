@@ -296,7 +296,6 @@ describe("readings cached before a key was configured", () => {
       registry: new GatewayAdapterRegistry([adapter]),
       getConfig: () => ({ sourceLabel: "AI Gateway", targets }),
       now: () => NOW_MS,
-      refreshMinIntervalMs: 0,
     });
     const codexId = service.listResources().resources[0]!.id;
     const caller = new AbortController();
@@ -311,6 +310,7 @@ describe("readings cached before a key was configured", () => {
     // from the configuration: still nothing of it is served.
     targets = [codex];
     const next = await service.getResource({ resourceId: codexId, refresh: true });
+    expect(calls).toBe(1);
     expect(next.usage.status).toBe("error");
     expect(next.observedAt).toBeNull();
     expect(JSON.stringify(next)).not.toContain("55bC76X2");

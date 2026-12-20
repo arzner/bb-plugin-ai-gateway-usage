@@ -471,7 +471,8 @@ export class UsageService {
       return result;
     }
     this.cache.delete(input.resourceId);
-    return keyEchoResult();
+    // Keep the time of the last successful reading, as the next error would.
+    return { ...keyEchoResult(), observedAt: result.observedAt };
   }
 
   private currentKeys(): string[] {

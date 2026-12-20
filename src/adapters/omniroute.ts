@@ -12,7 +12,6 @@ import {
 import {
   containsKeyFragment,
   KEY_ECHO_MESSAGE,
-  normalizeForKeyMatch,
   readingShowsKey,
   textContainsKey,
 } from "../security/key-echo.js";
