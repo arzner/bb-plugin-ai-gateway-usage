@@ -58,6 +58,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -82,7 +83,7 @@ import {
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
-import { renamedWindows, replayRecordings, replayShape } from "./replay-recording.mjs";
+import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
 // effect when Node starts and would route global fetch() through HTTP_PROXY) and
@@ -663,36 +664,59 @@ async function checkRealGateway(keys, proxy) {
 }
 
 /**
- * --record: every unique key has its sanitized /v1/me/status, nothing was
- * refused, and the built plugin shows the same windows from the recordings.
+ * --record: wait for every proxied request, stop recording, require the
+ * sanitized /v1/me/status of every unique key and no refusal, replay the
+ * recordings through the built plugin in the SDK's fake host, and only then
+ * write them to the --record directory (all or nothing).
  */
 async function checkRecordings(keys, proxy, results, lines) {
+  await proxy.settled();
+  proxy.stopRecording();
   if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
   const names = recordingNames(keys);
-  const statusFiles = proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.file).sort();
+  const statusFiles = [...proxy.recordings.keys()].filter((file) => file.endsWith("-status.json")).sort();
   assert.deepEqual(
     statusFiles,
     [...new Set(names.values())].map((name) => `${name}-status.json`).sort(),
     "every key must have its /v1/me/status recorded",
   );
-  const recordings = {};
+  const byProvider = {};
   for (const provider of Object.keys(PROVIDER_IDS)) {
-    if (keys[provider]) recordings[provider] = names.get(keys[provider]);
+    if (keys[provider]) byProvider[provider] = names.get(keys[provider]);
   }
-  const replayed = await replayRecordings(recordDir, recordings, await import("../dist/server.js"));
+  const nowMs = Date.now();
+  const replayed = await replayRecordings(proxy.recordings, byProvider, await import("../dist/server.js"));
   for (const { resource, result } of results) {
-    const replay = replayed[resource.providerId];
-    assert.deepEqual(
-      replayShape(replay),
-      replayShape(result),
-      `${resource.providerId}: the recording must replay the same windows`,
-    );
-    const renamed = renamedWindows(result, replay);
-    lines.push(
-      `${resource.providerId}: recording replays the same windows${renamed > 0 ? ` (${renamed} name(s) aliased)` : ""}`,
-    );
+    const diffs = replayDifferences(result, replayed[resource.providerId], proxy.recordingAliases.entries(), nowMs);
+    assert.deepEqual(diffs, [], `${resource.providerId}: the recording must replay the same reading`);
+    lines.push(`${resource.providerId}: recording replays the same reading`);
   }
-  lines.push(`${proxy.recorded.length} sanitized recording(s) in ${recordDir}`);
+  publishRecordings(proxy.recordings);
+  lines.push(`${proxy.recordings.size} sanitized recording(s) in ${recordDir}`);
+}
+
+/**
+ * Write the recordings next to --record in a private temporary directory and
+ * move them into place only when all are written; on any failure nothing is
+ * left behind.
+ */
+function publishRecordings(recordings) {
+  checkRecordDir(recordDir);
+  const parent = dirname(recordDir);
+  mkdirSync(parent, { recursive: true });
+  const staging = mkdtempSync(join(parent, ".record-"));
+  try {
+    for (const [file, { content }] of recordings) {
+      writeFileSync(join(staging, file), content, { mode: 0o600, flag: "wx" });
+    }
+    if (existsSync(recordDir)) {
+      for (const file of recordings.keys()) renameSync(join(staging, file), join(recordDir, file));
+    } else {
+      renameSync(staging, recordDir);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 /** Recording name of each unique key: its first provider in the keys file. */
@@ -800,7 +824,7 @@ try {
     gateway = await startMockOmniRoute({
       upstream: gatewayUrl,
       secrets: keysInUse,
-      ...(recordDir ? { recordDir, recordNames: recordingNames(keys) } : {}),
+      ...(recordDir ? { recordNames: recordingNames(keys) } : {}),
     });
   } else {
     gateway = await startMockOmniRoute({ routes: ROUTES });

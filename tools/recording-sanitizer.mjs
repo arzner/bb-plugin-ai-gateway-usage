@@ -3,99 +3,166 @@
  * -- --gateway … --keys-file … --record <dir>`), the starting point for new
  * fixtures in tests/fixtures/omniroute/.
  *
- * Each endpoint has a schema that mirrors src/adapters/omniroute-schemas.ts
- * (tests/recording-sanitizer.test.ts keeps them in step). Fields the schema
- * does not list are dropped. Per field:
+ * Each endpoint has a schema that mirrors src/adapters/omniroute-schemas.ts,
+ * including which fields are required (tests/recording-sanitizer.test.ts keeps
+ * them in step). Fields the schema does not list are dropped. Per field:
  *
- * - numbers, booleans, and ISO timestamps are kept where the schema expects
- *   them, and dropped when they have another type;
- * - enum fields keep only explicitly listed public values; anything else
- *   becomes an alias;
- * - identifiers and free text of any type (including numbers) become aliases;
- * - quota window names and model window labels keep only the public names the
- *   adapter maps; anything else becomes an alias.
+ * - numbers and booleans are kept where the schema expects them; timestamps
+ *   are re-serialized from the parsed date (`toISOString()`), never copied;
+ * - identifiers and free text of any type (ids, names, labels, connection
+ *   ids, pool names, slots, scope values) always become aliases (`conn-1`,
+ *   `pool-1`; numbers become numbers) from one alias table per run, so a value
+ *   seen in /v1/me/status and /v1/me/quota/<provider> keeps one alias;
+ * - fields the adapter reads meaning from (providers, metrics, windows, units,
+ *   sources, share status, quota window names, model window labels, …) keep
+ *   only values from explicit lists, the way the adapter compares them;
+ *   any other value refuses the whole recording, naming the field's path but
+ *   never the value. The plan is the exception: a customer's plan name only
+ *   names the badge, so it becomes an alias (`plan-1`);
+ * - a pool dimension's share period is derived the way the adapter derives
+ *   it and written to `window` (`5h`, `7d`, `1d`), its names become aliases.
  *
- * One alias table per run: a value seen in /v1/me/status and in
- * /v1/me/quota/<provider> gets the same alias in both, so they replay the same
- * way. Aliases are short words with a number (`pool-1`), chosen so that they
- * never contain a word the adapter reads meaning from (`session`, `5h`, `week`,
- * `day`, `spark`, `reserve`, …).
+ * The serialized result is refused when it still contains a key (verbatim or
+ * reformatted), the gateway's host name, an e-mail address, or a token-like
+ * string.
  */
 import { containsKey } from "./livecheck-scenarios.mjs";
+
+/** A refusal: the message names a field path, never a value. */
+export class RecordingRefused extends Error {}
+
+// ---------------------------------------------------------------------------
+// Public names
+// ---------------------------------------------------------------------------
+
+const CLAUDE_FAMILIES = ["opus", "sonnet", "haiku"];
+const CLAUDE_IDS = [
+  "claude-opus-4",
+  "claude-opus-4-1",
+  "claude-opus-4-5",
+  "claude-opus-4-6",
+  "claude-sonnet-4",
+  "claude-sonnet-4-5",
+  "claude-sonnet-4-6",
+  "claude-haiku-4-5",
+  "claude-3-7-sonnet",
+  "claude-3-5-sonnet",
+  "claude-3-5-haiku",
+].flatMap((id) => [id, `${id}-thinking`]);
+const GPT_IDS = [
+  "gpt-5",
+  "gpt-5-codex",
+  "gpt-5.1",
+  "gpt-5.1-codex",
+  "gpt-5.1-codex-max",
+  "gpt-5.1-codex-mini",
+  "gpt-5.2",
+  "gpt-5.2-codex",
+  "gpt-5.3-codex",
+  "gpt-5.3-codex-spark",
+];
+const GEMINI_IDS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro", "gemini-3-flash", "gemini-3-pro-high", "gemini-3-pro-low"];
+const MODELS = [...CLAUDE_FAMILIES, ...CLAUDE_IDS, ...GPT_IDS, ...GEMINI_IDS, "spark", "reserve", "code review"];
+
+/**
+ * Exactly the quota window names (accountQuotas[].quotas keys) and model
+ * window labels (pools[].accounts[].modelWindows.windows[].label) that may be
+ * kept. One list for both endpoints, so a name is treated the same in both.
+ */
+export const PUBLIC_WINDOW_NAMES = new Set([
+  "session",
+  "weekly",
+  "5h",
+  "7d",
+  "session (5h)",
+  "weekly (7d)",
+  "gemini_session",
+  "gemini_weekly",
+  "claude_gpt_session",
+  "claude_gpt_weekly",
+  "code_review",
+  "code_review_weekly",
+  "code_review_session",
+  "code_review_5h",
+  "spark_session",
+  "spark_weekly",
+  "reserve_session",
+  "reserve_weekly",
+  ...CLAUDE_IDS,
+  ...MODELS.flatMap((model) => [
+    `session ${model}`,
+    `weekly ${model}`,
+    `session ${model} (5h)`,
+    `weekly ${model} (7d)`,
+  ]),
+  ...GPT_IDS.flatMap((id) => {
+    const slug = id.replace(/[.-]/gu, "_");
+    return [`${slug}_session`, `${slug}_weekly`];
+  }),
+]);
+
+const lowerSet = (values) => ({ values: new Set(values), canonical: (v) => v.trim().toLowerCase() });
+const exactSet = (values) => ({ values: new Set(values), canonical: (v) => v });
+
+const PROVIDERS = lowerSet([
+  "codex",
+  "openai",
+  "openai-codex",
+  "claude",
+  "anthropic",
+  "claude-code",
+  "agy",
+  "antigravity",
+  "acp-antigravity",
+  "google-antigravity",
+]);
+const PLANS = lowerSet(
+  ["free", "go", "plus", "pro", "prolite", "max", "max_5x", "max_20x", "ultra", "team", "business", "enterprise", "education", "edu"].flatMap(
+    (plan) =>
+      ["", "default_"].flatMap((d) =>
+        ["", "claude_", "codex_", "openai_", "agy_", "antigravity_", "anthropic_"].map((p) => `${d}${p}${plan}`),
+      ),
+  ),
+);
+const METRICS = lowerSet(["usd", "tokens", "requests"]);
+const TOKEN_METRICS = lowerSet(["input", "output", "total", "cacheread", "cachecreation", "reasoning"]);
+const LIMIT_WINDOWS = lowerSet(["minute", "hourly", "daily", "weekly", "monthly"]);
+const SOURCES = lowerSet(["budget", "key_quota", "token_limit", "usage_limit"]);
+// The adapter compares `scope.type !== "global"` exactly.
+const SCOPE_TYPES = exactSet(["global", "key", "model", "provider", "connection"]);
+const COST_PERIODS = lowerSet(["daily", "weekly", "monthly"]);
+const CURRENCIES = exactSet(["USD"]);
+const REASONS = lowerSet([
+  "connection_lookup_failed",
+  "not_supported",
+  "fetch_failed",
+  "not_available",
+  "store_unavailable",
+  "percent_attribution_unavailable",
+  "window_not_reported",
+]);
+// The adapter compares these exactly (`unit === "percent"`, `status === "unavailable"`).
+const UNITS = exactSet(["percent", "usd", "tokens", "requests"]);
+const SHARE_STATUSES = exactSet(["active", "idle", "exhausted", "exceeded", "paused", "unavailable"]);
+const SPANS = exactSet(["5h", "7d", "1d", "session", "weekly", "daily"]);
+const MODEL_WINDOW_KINDS = exactSet(["five-hour", "daily", "weekly", "custom", "session"]);
+
+// ---------------------------------------------------------------------------
+// Schemas
+// ---------------------------------------------------------------------------
 
 const NUM = { kind: "num" };
 const BOOL = { kind: "bool" };
 const TIME = { kind: "time" };
-/** A value kept only when it matches; anything else becomes `<prefix>-N`. */
-const oneOf = (pattern, prefix = "value") => ({ kind: "enum", pattern, prefix });
-/** Identifiers and free text of any type: replaced by `<prefix>-N` (a number stays a number). */
+const listed = (set) => ({ kind: "listed", set });
 const alias = (prefix) => ({ kind: "alias", prefix });
-const obj = (fields) => ({ kind: "object", fields });
+const PLAN = { kind: "plan" };
+const WINDOW_NAME = { kind: "windowName" };
+const obj = (fields, required = []) => ({ kind: "object", fields, required: new Set(required) });
 const arr = (item) => ({ kind: "array", item });
 /** An object keyed by quota window names, each value following `item`. */
 const windowMap = (item) => ({ kind: "windows", item });
-
-/** Public model families with a single-digit version; no free numeric suffix. */
-const MODEL =
-  "(?:claude-)?(?:opus|sonnet|haiku)(?:-\\d(?:[.-]\\d)?)?(?:-thinking)?" +
-  "|gemini-\\d(?:\\.\\d)?-(?:pro|flash)(?:-(?:high|low|image|lite))?" +
-  "|gpt-\\d(?:\\.\\d)?(?:-codex)?(?:-(?:mini|max|spark))?" +
-  "|spark|reserve|code review|gemini|claude/gpt";
-const PERIOD = "(?:session|weekly)";
-const SPAN = "(?:5h|7d)";
-
-/** Exactly the quota window names the adapter maps; anything else becomes `window-N`. */
-export const KNOWN_WINDOW = new RegExp(
-  "^(?:" +
-    [
-      `${PERIOD}|${SPAN}|${PERIOD} \\(${SPAN}\\)`,
-      `${PERIOD} (?:${MODEL})(?: \\(${SPAN}\\))?`,
-      "gemini_session|gemini_weekly|claude_gpt_session|claude_gpt_weekly",
-      "code_review|code_review_weekly|code_review_session|code_review_5h",
-      "(?:spark|reserve)_(?:session|weekly|5h|7d)",
-      "claude-(?:opus|sonnet|haiku)(?:-\\d(?:[.-]\\d)?)?(?:-thinking)?",
-      `${MODEL}`,
-    ].join("|") +
-    ")$",
-  "u",
-);
-
-/** Model window labels and ids such as "weekly sonnet (7d)". */
-export const KNOWN_WINDOW_LABEL = new RegExp(
-  `^(?:${PERIOD}|${SPAN}|${PERIOD} \\(${SPAN}\\)|${PERIOD} (?:${MODEL})(?: \\(${SPAN}\\))?|(?:${MODEL}))$`,
-  "u",
-);
-
-const PROVIDER = oneOf(
-  /^(?:codex|openai|openai-codex|claude|anthropic|claude-code|agy|antigravity|acp-antigravity|google-antigravity)$/u,
-  "provider",
-);
-/** Public subscription plan names; a customer's own plan name becomes `plan-N`. */
-const PLAN = oneOf(
-  /^(?:default_)?(?:claude_|codex_|openai_|agy_)?(?:free|go|plus|pro|prolite|max|max_5x|max_20x|ultra|team|business|enterprise|education|edu)$/iu,
-  "plan",
-);
-const METRIC = oneOf(/^(?:usd|tokens|requests)$/u, "metric");
-const TOKEN_METRIC = oneOf(/^(?:input|output|total|cacheRead|cacheCreation|reasoning)$/u, "metric");
-const LIMIT_WINDOW = oneOf(/^(?:minute|hourly|daily|weekly|monthly)$/u, "period");
-const SOURCE = oneOf(/^(?:budget|key_quota|token_limit|usage_limit)$/u, "source");
-const SCOPE_TYPE = oneOf(/^(?:global|key|model|provider|connection)$/u, "scope");
-const COST_PERIOD = oneOf(/^(?:daily|weekly|monthly)$/u, "period");
-const CURRENCY = oneOf(/^USD$/u, "currency");
-const REASON = oneOf(
-  /^(?:connection_lookup_failed|not_supported|fetch_failed|not_available|store_unavailable|percent_attribution_unavailable|window_not_reported)$/u,
-  "reason",
-);
-const UNIT = oneOf(/^(?:percent|usd|tokens|requests)$/u, "unit");
-const SHARE_STATUS = oneOf(/^(?:active|idle|exhausted|exceeded|paused|unavailable)$/u, "status");
-const MODEL_WINDOW_SPAN = oneOf(/^(?:5h|7d|1d|session|weekly|daily)$/u, "span");
-const MODEL_WINDOW_KIND = oneOf(/^(?:five-hour|daily|weekly|custom|session)$/u, "kind");
-/** Pool dimension names the adapter reads the share period from. */
-const DIMENSION = oneOf(
-  /^(?:5h|7d|1d|session|weekly|daily|five-hour|five_hour|share_5h|share_7d|share_1d)$/u,
-  "dim",
-);
-const WINDOW_LABEL = { kind: "windowLabel" };
+const DIMENSION = { kind: "dimension" };
 
 const TOKENS = obj({ input: NUM, output: NUM, cacheRead: NUM, cacheCreation: NUM, reasoning: NUM, total: NUM });
 const PERIOD_USAGE = obj({
@@ -113,8 +180,8 @@ export const STATUS_SCHEMA = obj({
   apiKey: obj({ id: alias("key"), name: alias("key") }),
   usage: obj({
     cost: obj({
-      period: COST_PERIOD,
-      currency: CURRENCY,
+      period: listed(COST_PERIODS),
+      currency: listed(CURRENCIES),
       usedUsd: NUM,
       limitUsd: NUM,
       remainingUsd: NUM,
@@ -126,77 +193,88 @@ export const STATUS_SCHEMA = obj({
     weekly: PERIOD_USAGE,
   }),
   limits: arr(
-    obj({
-      id: alias("limit"),
-      source: SOURCE,
-      metric: METRIC,
-      tokenMetric: TOKEN_METRIC,
-      scope: obj({ type: SCOPE_TYPE, value: alias("scope") }),
-      window: LIMIT_WINDOW,
-      limit: NUM,
-      used: NUM,
-      utilization: NUM,
-      exceeded: BOOL,
-      resetAt: TIME,
-    }),
+    obj(
+      {
+        id: alias("limit"),
+        source: listed(SOURCES),
+        metric: listed(METRICS),
+        tokenMetric: listed(TOKEN_METRICS),
+        scope: obj({ type: listed(SCOPE_TYPES), value: alias("scope") }, ["type"]),
+        window: listed(LIMIT_WINDOWS),
+        limit: NUM,
+        used: NUM,
+        utilization: NUM,
+        exceeded: BOOL,
+        resetAt: TIME,
+      },
+      ["metric", "window", "limit", "used"],
+    ),
   ),
   accountQuotas: arr(
-    obj({
-      provider: PROVIDER,
-      connectionId: alias("conn"),
-      label: alias("account"),
-      available: BOOL,
-      reason: REASON,
-      stale: BOOL,
-      fetchedAt: TIME,
-      plan: PLAN,
-      quotas: windowMap(QUOTA_ENTRY),
-    }),
+    obj(
+      {
+        provider: listed(PROVIDERS),
+        connectionId: alias("conn"),
+        label: alias("account"),
+        available: BOOL,
+        reason: { kind: "reason" },
+        stale: BOOL,
+        fetchedAt: TIME,
+        plan: PLAN,
+        quotas: windowMap(QUOTA_ENTRY),
+      },
+      ["provider"],
+    ),
   ),
 });
 
-export const QUOTA_SCHEMA = obj({
-  pools: arr(
-    obj({
-      id: alias("pool"),
-      ref: alias("pool"),
-      name: alias("pool"),
-      weight: NUM,
-      cap: obj({ unit: UNIT, value: NUM }),
-      accounts: arr(
-        obj({
-          connectionId: alias("conn"),
-          provider: PROVIDER,
-          slot: alias("slot"),
-          label: alias("account"),
-          modelWindows: obj({
-            windows: arr(
-              obj({
-                id: WINDOW_LABEL,
-                label: WINDOW_LABEL,
-                usedPercent: NUM,
-                resetAt: TIME,
-                window: MODEL_WINDOW_SPAN,
-                kind: MODEL_WINDOW_KIND,
-              }),
-            ),
+const MODEL_WINDOW = obj(
+  {
+    id: alias("mw"),
+    label: WINDOW_NAME,
+    usedPercent: NUM,
+    resetAt: TIME,
+    window: listed(SPANS),
+    kind: listed(MODEL_WINDOW_KINDS),
+  },
+  ["label", "usedPercent"],
+);
+
+export const QUOTA_SCHEMA = obj(
+  {
+    pools: arr(
+      obj({
+        id: alias("pool"),
+        ref: alias("pool"),
+        name: alias("pool"),
+        weight: NUM,
+        cap: obj({ unit: listed(UNITS), value: NUM }, ["unit", "value"]),
+        accounts: arr(
+          obj({
+            connectionId: alias("conn"),
+            provider: listed(PROVIDERS),
+            slot: alias("slot"),
+            label: alias("account"),
+            modelWindows: obj({ windows: arr(MODEL_WINDOW) }),
+            dimensions: arr(DIMENSION),
           }),
-          dimensions: arr(
-            obj({
-              id: DIMENSION,
-              key: DIMENSION,
-              name: DIMENSION,
-              label: DIMENSION,
-              window: MODEL_WINDOW_SPAN,
-              unit: UNIT,
-              account: obj({ usedPercent: NUM, resetAt: TIME }),
-              yourShare: obj({ status: SHARE_STATUS, fairShare: NUM, consumed: NUM, remaining: NUM }),
-            }),
-          ),
-        }),
-      ),
-    }),
-  ),
+        ),
+      }),
+    ),
+  },
+  ["pools"],
+);
+
+/** Fields of a pool dimension, for the schema mirror test. */
+export const DIMENSION_FIELDS = obj({
+  id: alias("dim"),
+  key: alias("dim"),
+  name: alias("dim"),
+  label: alias("dim"),
+  window: listed(SPANS),
+  unit: listed(UNITS),
+  account: obj({ usedPercent: NUM, resetAt: TIME }),
+  yourShare: obj({ status: listed(SHARE_STATUSES), fairShare: NUM, consumed: NUM, remaining: NUM }),
 });
 
 /** The recording schema for an OmniRoute path, or null when it is not recorded. */
@@ -206,48 +284,80 @@ export function recordingSchema(path) {
   return null;
 }
 
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
-const EMAIL = /[^\s"@]+@[^\s"@]+\.[^\s"@]+/u;
-const TOKEN_LIKE = /\b(?:sk|pk|rk|key)[-_][A-Za-z0-9_-]{8,}/iu;
+// ---------------------------------------------------------------------------
+// Aliases
+// ---------------------------------------------------------------------------
 
 /**
- * A new alias table for one run. `alias(raw, prefix)` gives every distinct raw
- * value (by type and content) one alias: `<prefix>-N` for strings and other
- * types, the next free number for numbers.
+ * A new alias table for one run. `alias(raw, prefix)` gives every distinct
+ * value one alias: strings are compared trimmed (as the adapter does), an
+ * empty string stays empty, numbers get the next free number. `entries()`
+ * lists the string aliases (raw -> alias) for comparing replays.
  */
 export function createAliasTable() {
   const table = new Map();
+  const strings = new Map();
   let nextNumber = 1;
   const counters = new Map();
   return {
     alias(raw, prefix) {
-      const id = `${typeof raw}:${JSON.stringify(raw)}`;
+      if (typeof raw === "string" && raw.trim() === "") return "";
+      const value = typeof raw === "string" ? raw.trim() : raw;
+      const id = `${typeof value}:${JSON.stringify(value)}`;
       if (!table.has(id)) {
-        if (typeof raw === "number") {
+        if (typeof value === "number") {
           table.set(id, nextNumber++);
         } else {
           const n = (counters.get(prefix) ?? 0) + 1;
           counters.set(prefix, n);
           table.set(id, `${prefix}-${n}`);
+          if (typeof value === "string") strings.set(value, `${prefix}-${n}`);
         }
       }
       return table.get(id);
     },
-    get size() {
-      return table.size;
+    entries() {
+      return [...strings.entries()];
     },
   };
 }
 
+// ---------------------------------------------------------------------------
+// Sanitizing
+// ---------------------------------------------------------------------------
+
+/** The share period the adapter derives for a dimension (resolveSharePeriod). */
+export function sharePeriod(dim) {
+  const text = (v) => (typeof v === "string" ? v : "");
+  const probe = `${text(dim.window)} ${text(dim.name)} ${text(dim.key)} ${text(dim.id)} ${text(dim.label)}`
+    .trim()
+    .toLowerCase();
+  if (/5h|five-hour|five_hour|session/u.test(probe)) return "5h";
+  if (/7d|weekly|week/u.test(probe)) return "7d";
+  if (/1d|daily|day/u.test(probe)) return "1d";
+  return null;
+}
+
+function canonicalTime(value) {
+  if (typeof value !== "string") return undefined;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms < 0 || ms > Date.UTC(9999, 11, 31)) return undefined;
+  return new Date(ms).toISOString();
+}
+
 /**
- * Sanitize one gateway response for a recording, following `schema`.
- * Throws when the result still contains one of `secrets` (verbatim or
- * reformatted), one of `forbidden` (for example the gateway's host name), an
- * e-mail address, or a token-like string.
+ * Sanitize one gateway response for a recording, following `schema`. Throws
+ * `RecordingRefused` for a value outside the explicit lists, a missing
+ * required field, or a result that still contains one of `secrets`, one of
+ * `forbidden` (the gateway's host name), an e-mail address, or a token-like
+ * string.
  */
 export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, aliases = createAliasTable(), forbidden = [] }) {
   const DROP = Symbol("drop");
-  const walk = (node, spec) => {
+  const refuse = (path, why) => {
+    throw new RecordingRefused(`${why} at ${path || "<root>"}`);
+  };
+  const walk = (node, spec, path) => {
     if (node === null) return null;
     switch (spec.kind) {
       case "num":
@@ -255,22 +365,44 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
       case "bool":
         return typeof node === "boolean" ? node : DROP;
       case "time":
-        return typeof node === "string" && ISO_TIME.test(node) ? node : DROP;
-      case "enum":
-        return typeof node === "string" && spec.pattern.test(node) ? node : aliases.alias(node, spec.prefix);
+        return canonicalTime(node) ?? DROP;
+      case "listed": {
+        if (typeof node !== "string") return DROP;
+        const canonical = spec.set.canonical(node);
+        return spec.set.values.has(canonical) ? canonical : refuse(path, "unlisted value");
+      }
       case "alias":
-        return aliases.alias(node, spec.prefix);
-      case "windowLabel":
-        return typeof node === "string" && KNOWN_WINDOW_LABEL.test(node) ? node : aliases.alias(node, "window");
+        return typeof node === "string" || typeof node === "number" ? aliases.alias(node, spec.prefix) : DROP;
+      case "plan": {
+        if (typeof node === "string") {
+          const canonical = PLANS.canonical(node);
+          return PLANS.values.has(canonical) ? canonical : aliases.alias(node, "plan");
+        }
+        return typeof node === "number" ? aliases.alias(node, "plan") : DROP;
+      }
+      case "reason": {
+        if (typeof node !== "string") return DROP;
+        const canonical = REASONS.canonical(node);
+        // Any other reason shows the same generic message in the adapter.
+        return REASONS.values.has(canonical) ? canonical : aliases.alias(node, "reason");
+      }
+      case "windowName":
+        if (typeof node !== "string") return DROP;
+        return PUBLIC_WINDOW_NAMES.has(node) ? node : refuse(path, "unlisted window name");
       case "array":
-        return Array.isArray(node) ? node.map((item) => walk(item, spec.item)).filter((v) => v !== DROP) : DROP;
+        return Array.isArray(node)
+          ? node.map((item, i) => walk(item, spec.item, `${path}[${i}]`)).filter((v) => v !== DROP)
+          : DROP;
       case "object": {
         if (typeof node !== "object" || Array.isArray(node)) return DROP;
         const out = {};
         for (const [key, fieldSpec] of Object.entries(spec.fields)) {
           if (!Object.hasOwn(node, key)) continue;
-          const v = walk(node[key], fieldSpec);
+          const v = walk(node[key], fieldSpec, path ? `${path}.${key}` : key);
           if (v !== DROP) out[key] = v;
+        }
+        for (const key of spec.required) {
+          if (!Object.hasOwn(out, key)) refuse(path ? `${path}.${key}` : key, "missing required field");
         }
         return out;
       }
@@ -278,9 +410,23 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
         if (typeof node !== "object" || Array.isArray(node)) return DROP;
         const out = {};
         for (const [key, v] of Object.entries(node)) {
-          const name = KNOWN_WINDOW.test(key) ? key : aliases.alias(key, "window");
-          const walked = walk(v, spec.item);
-          if (walked !== DROP) out[name] = walked;
+          if (!PUBLIC_WINDOW_NAMES.has(key)) refuse(`${path}.<window name>`, "unlisted window name");
+          const walked = walk(v, spec.item, `${path}.${key}`);
+          if (walked !== DROP) out[key] = walked;
+        }
+        return out;
+      }
+      case "dimension": {
+        if (typeof node !== "object" || node === null || Array.isArray(node)) return DROP;
+        const out = walk(node, DIMENSION_FIELDS, path);
+        if (out === DROP) return DROP;
+        const period = sharePeriod(node);
+        if (period === null) {
+          // A custom period is named after the dimension: nothing public to keep.
+          if (Object.hasOwn(node, "unit") && node.unit === "percent") refuse(path, "dimension without a 5h, 7d, or 1d period");
+          delete out.window;
+        } else {
+          out.window = period;
         }
         return out;
       }
@@ -288,20 +434,23 @@ export function sanitizeRecording(value, { secrets, schema = STATUS_SCHEMA, alia
         return DROP;
     }
   };
-  const result = walk(value, schema);
-  const sanitized = result === DROP ? {} : result;
+  const result = walk(value, schema, "");
+  const sanitized = result === DROP ? refuse("", "not a JSON object") : result;
   assertPublishable(JSON.stringify(sanitized), secrets, forbidden);
   return sanitized;
 }
 
-/** Throws when `text` is not safe to publish as a fixture. */
+const EMAIL = /[^\s"@]+@[^\s"@]+\.[^\s"@]+/u;
+const TOKEN_LIKE = /\b(?:sk|pk|rk|key)[-_][A-Za-z0-9_-]{8,}/iu;
+
+/** Throws `RecordingRefused` when `text` is not safe to publish as a fixture. */
 export function assertPublishable(text, secrets, forbidden = []) {
-  if (containsKey(text, secrets)) throw new Error("recording still contains a key");
+  if (containsKey(text, secrets)) throw new RecordingRefused("recording still contains a key");
   const lower = text.toLowerCase();
   if (forbidden.some((value) => value.length > 0 && lower.includes(value.toLowerCase()))) {
-    throw new Error("recording still contains the gateway's host name");
+    throw new RecordingRefused("recording still contains the gateway's host name");
   }
   if (EMAIL.test(text) || TOKEN_LIKE.test(text)) {
-    throw new Error("recording still contains an e-mail address or a token-like string");
+    throw new RecordingRefused("recording still contains an e-mail address or a token-like string");
   }
 }

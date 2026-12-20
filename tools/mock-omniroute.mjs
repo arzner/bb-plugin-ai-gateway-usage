@@ -6,7 +6,7 @@
  *
  *   routes = {
  *     "<api key>": {
- *       status: { fixture: "codex-status.json" } | { body: {...} } | { http: 401 } | { raw: "not json" },
+ *       status: { fixture: "codex-status.json" } | { body: {...} | () => {...} } | { http: 401 } | { raw: "not json" },
  *       quota: { claude: { fixture: "claude-quota.json" }, codex: { http: 404 } },
  *     },
  *   }
@@ -16,18 +16,28 @@
  * Proxy mode (`upstream`) forwards OmniRoute's self-service paths to a real
  * gateway origin without following redirects, and only with keys from
  * `secrets`; requests with any other key are refused and listed in `rejected`.
- * With `recordDir`, each successful self-service response is also written
- * there, sanitized (tools/recording-sanitizer.mjs), as `<name>-status.json` or
- * `<name>-<provider>-quota.json`, where `recordNames` maps each key to a name.
- * Refused or failed recordings are listed in `recordErrors`.
+ * With `recordNames` (a Map from key to name), each successful self-service
+ * response is also kept in memory, sanitized (tools/recording-sanitizer.mjs),
+ * as `recordings` (file name -> { key, url, content }): `<name>-status.json`
+ * or `<name>-<provider>-quota.json`; a repeated response must be identical.
+ * Nothing is written to disk here. Refused recordings are listed in
+ * `recordErrors` (messages name field paths, never values). `settled()`
+ * waits for every request in progress; after `stopRecording()` any further
+ * recording is an error.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertPublishable, createAliasTable, recordingSchema, sanitizeRecording } from "./recording-sanitizer.mjs";
+import {
+  assertPublishable,
+  createAliasTable,
+  recordingSchema,
+  RecordingRefused,
+  sanitizeRecording,
+} from "./recording-sanitizer.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const FIXTURE_DIR = join(ROOT, "tests", "fixtures", "omniroute");
@@ -58,7 +68,9 @@ function respond(res, reply) {
     return;
   }
   // Load before writing the status, so a broken fixture can still answer 500.
-  const body = JSON.stringify(reply.body !== undefined ? reply.body : loadFixture(reply.fixture));
+  const value =
+    typeof reply.body === "function" ? reply.body() : reply.body !== undefined ? reply.body : loadFixture(reply.fixture);
+  const body = JSON.stringify(value);
   res.writeHead(200, { "content-type": "application/json" });
   res.end(body);
 }
@@ -118,16 +130,15 @@ export function directUpstreamGet(origin, path, headers, { limit = MAX_PROXY_BOD
  * Start the test gateway on 127.0.0.1 (ephemeral port unless `port` is set).
  * Every fixture named in `routes` is loaded up front, so a missing or broken
  * fixture fails before anything else starts. Returns { baseUrl, requests,
- * rejected, served, recorded, recordErrors, errors, close }: `served` holds
- * the keys whose /v1/me/status succeeded upstream (proxy mode), `recorded` the
- * files written ({ key, url, file }), `errors` any handler failure.
+ * rejected, served, recordings, recordErrors, recordingAliases, settled,
+ * stopRecording, errors, close }: `served` holds the keys whose /v1/me/status
+ * succeeded upstream (proxy mode), `errors` any handler failure.
  */
 export function startMockOmniRoute({
   routes = {},
   upstream,
   secrets = [],
   port = 0,
-  recordDir,
   recordNames,
 } = {}) {
   for (const route of Object.values(routes)) {
@@ -141,36 +152,55 @@ export function startMockOmniRoute({
   const served = new Set();
   const allowedKeys = new Set(secrets);
   const upstreamOrigin = upstream ? new URL(upstream).origin : undefined;
-  const recorded = [];
+  const recordings = new Map();
   const recordErrors = [];
   // One alias table per run, so a value seen in /status and /quota keeps one alias.
   const recordingAliases = createAliasTable();
-  if (recordDir && (!upstream || !recordNames)) throw new Error("recording needs upstream and recordNames");
+  if (recordNames && !upstream) throw new Error("recording needs upstream");
   const forbidden = upstream ? [new URL(upstream).hostname] : [];
+  let recording = Boolean(recordNames);
+  const pending = new Set();
 
   const record = (key, url, body) => {
+    if (!recording) {
+      recordErrors.push(`${url}: a response arrived after the recordings were checked`);
+      return;
+    }
     try {
       const name = recordNames.get(key);
-      if (!name) throw new Error("no recording name for this key");
+      if (!name) throw new RecordingRefused("no recording name for this key");
       const quota = /^\/v1\/me\/quota\/([a-z]+)$/u.exec(url);
       const file = quota ? `${name}-${quota[1]}-quota.json` : `${name}-status.json`;
-      const sanitized = sanitizeRecording(JSON.parse(body), {
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        // Never the parser's message: it quotes part of the response.
+        throw new RecordingRefused("the response is not valid JSON");
+      }
+      const sanitized = sanitizeRecording(parsed, {
         secrets,
         schema: recordingSchema(url),
         aliases: recordingAliases,
         forbidden,
       });
       const content = JSON.stringify(sanitized, null, 2) + "\n";
-      // The exact bytes that will be written, checked once more right before.
+      // The exact bytes that will be written, checked once more.
       assertPublishable(content, secrets, forbidden);
-      mkdirSync(recordDir, { recursive: true, mode: 0o700 });
-      const target = join(recordDir, file);
-      const partial = `${target}.partial`;
-      writeFileSync(partial, content, { mode: 0o600, flag: "wx" });
-      renameSync(partial, target);
-      recorded.push({ key, url, file });
+      const earlier = recordings.get(file);
+      if (earlier) {
+        // A key shared by two providers is read twice: both readings must
+        // come from the same response, or the replay could not match both.
+        if (earlier.content !== content) {
+          throw new RecordingRefused("two responses for one key differ; run again");
+        }
+        return;
+      }
+      recordings.set(file, { key, url, content });
     } catch (error) {
-      recordErrors.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
+      // Only the sanitizer's own messages (field paths, never values).
+      const message = error instanceof RecordingRefused ? error.message : "the recording failed";
+      recordErrors.push(`${url}: ${message}`);
     }
   };
 
@@ -212,7 +242,7 @@ export function startMockOmniRoute({
       res.writeHead(upstreamRes.status, { "content-type": upstreamRes.contentType ?? "application/json" });
       res.end(upstreamRes.body);
       if (url === "/v1/me/status" && upstreamRes.status === 200) served.add(key);
-      if (recordDir && upstreamRes.status === 200 && recordingSchema(url)) record(key, url, upstreamRes.body);
+      if (recordNames && upstreamRes.status === 200 && recordingSchema(url)) record(key, url, upstreamRes.body);
       return;
     }
 
@@ -234,7 +264,10 @@ export function startMockOmniRoute({
   };
 
   const server = http.createServer((req, res) => {
-    handle(req, res).catch((error) => {
+    const done = handle(req, res);
+    pending.add(done);
+    done.finally(() => pending.delete(done)).catch(() => {});
+    done.catch((error) => {
       // Surface the failure to the run instead of escaping the handler.
       errors.push(error instanceof Error ? error.message : String(error));
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
@@ -251,8 +284,15 @@ export function startMockOmniRoute({
         requests,
         rejected,
         served,
-        recorded,
+        recordings,
         recordErrors,
+        recordingAliases,
+        settled: async () => {
+          while (pending.size > 0) await Promise.allSettled([...pending]);
+        },
+        stopRecording: () => {
+          recording = false;
+        },
         errors,
         close: () =>
           new Promise((done) => {

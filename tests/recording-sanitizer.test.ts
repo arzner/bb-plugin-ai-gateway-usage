@@ -1,50 +1,61 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { z } from "zod";
 
-import { OmniRouteUsageAdapter } from "../src/adapters/omniroute.js";
 import {
   omniRouteQuotaResponseSchema,
   omniRouteStatusResponseSchema,
 } from "../src/adapters/omniroute-schemas.js";
-import type { GatewayKeyTarget } from "../src/adapters/types.js";
+// @ts-expect-error -- plain ESM tool without type declarations
+import { KEYS, ROUTES } from "../tools/livecheck-scenarios.mjs";
 // @ts-expect-error -- plain ESM tool without type declarations
 import { loadFixture, startMockOmniRoute } from "../tools/mock-omniroute.mjs";
 import {
-  assertPublishable,
   createAliasTable,
-  KNOWN_WINDOW,
+  DIMENSION_FIELDS,
   QUOTA_SCHEMA,
   recordingSchema,
   sanitizeRecording,
   STATUS_SCHEMA,
   // @ts-expect-error -- plain ESM tool without type declarations
 } from "../tools/recording-sanitizer.mjs";
-// @ts-expect-error -- plain ESM tool without type declarations
-import { replayShape } from "../tools/replay-recording.mjs";
+import {
+  readThroughFakeHost,
+  replayDifferences,
+  replayRecordings,
+  // @ts-expect-error -- plain ESM tool without type declarations
+} from "../tools/replay-recording.mjs";
 
-type Spec = { kind: string; fields?: Record<string, Spec>; item?: Spec };
+type Spec = { kind: string; fields?: Record<string, Spec>; item?: Spec; required?: Set<string> };
 
-/** Field tree of a zod schema: object keys, recursing through wrappers. */
+function unwrap(schema: z.ZodType): { optional: boolean; inner: z.ZodType } {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let def = (schema as any)._zod.def;
+  let optional = false;
+  let inner = schema;
+  while (["optional", "nullable", "default", "pipe"].includes(def.type)) {
+    if (def.type === "optional" || def.type === "default") optional = true;
+    inner = def.type === "pipe" ? def.in : def.innerType;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    def = (inner as any)._zod.def;
+  }
+  return { optional, inner };
+}
+
+/** Field tree of a zod schema: `name` or `name?` per field, recursing. */
 function zodTree(schema: z.ZodType): unknown {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const def = (schema as any)._zod.def;
+  const def = (unwrap(schema).inner as any)._zod.def;
   switch (def.type) {
-    case "optional":
-    case "nullable":
-    case "default":
-      return zodTree(def.innerType);
-    case "pipe":
-      return zodTree(def.in);
     case "array":
       return { array: zodTree(def.element) };
     case "record":
       return { windows: zodTree(def.valueType) };
     case "object":
       return Object.fromEntries(
-        Object.entries(def.shape as Record<string, z.ZodType>).map(([k, v]) => [k, zodTree(v)]),
+        Object.entries(def.shape as Record<string, z.ZodType>).map(([k, v]) => [
+          unwrap(v).optional ? `${k}?` : k,
+          zodTree(v),
+        ]),
       );
     default:
       return "leaf";
@@ -55,11 +66,15 @@ function zodTree(schema: z.ZodType): unknown {
 function specTree(spec: Spec): unknown {
   switch (spec.kind) {
     case "object":
-      return Object.fromEntries(Object.entries(spec.fields!).map(([k, v]) => [k, specTree(v)]));
+      return Object.fromEntries(
+        Object.entries(spec.fields!).map(([k, v]) => [spec.required!.has(k) ? k : `${k}?`, specTree(v)]),
+      );
     case "array":
       return { array: specTree(spec.item!) };
     case "windows":
       return { windows: specTree(spec.item!) };
+    case "dimension":
+      return specTree(DIMENSION_FIELDS);
     default:
       return "leaf";
   }
@@ -67,52 +82,11 @@ function specTree(spec: Spec): unknown {
 
 const NOW_MS = Date.parse("2026-12-17T22:00:00.000Z");
 const KEY = "sk-recorder-test-key-1234";
-const tempDirs: string[] = [];
-afterEach(() => {
-  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
-
-function target(providerId: string, hint: string): GatewayKeyTarget {
-  return {
-    id: `omniroute:${providerId}`,
-    adapter: "omniroute",
-    providerId,
-    gatewayProviderHint: hint,
-    label: providerId,
-    baseUrl: "https://gateway.example.com",
-    apiKey: KEY,
-  };
-}
-
-async function collect(t: GatewayKeyTarget, status: unknown, quota?: unknown) {
-  const adapter = new OmniRouteUsageAdapter({
-    fetchImpl: async (input) => {
-      const url = String(input);
-      if (url.endsWith("/v1/me/status")) return Response.json(status);
-      if (quota !== undefined && url.includes("/v1/me/quota/")) return Response.json(quota);
-      return new Response("Not Found", { status: 404 });
-    },
-  });
-  return adapter.collect(t, { refresh: true, signal: new AbortController().signal, nowMs: NOW_MS });
-}
-
-/** A status response with private values, as a real gateway might send it. */
-function privateStatus() {
-  const status = loadFixture("codex-status.json", NOW_MS);
-  status.generatedAt = "2026-12-17T21:59:00.000Z";
-  status.apiKey = { id: "64ed222b-3be7-40d0-ac0e-8a75e5abc6f7", name: "acme-prod-codex" };
-  status.accountQuotas[0].label = "ja***@acme.example";
-  status.accountQuotas[0].connectionId = "conn-4711-acme";
-  status.accountQuotas[0].quotas.spark_session = { usedPercentage: 7, resetAt: new Date(NOW_MS + 3600_000).toISOString() };
-  status.accountQuotas[0].quotas.spark_weekly = { usedPercentage: 9, resetAt: new Date(NOW_MS + 86400_000).toISOString() };
-  status.accountQuotas[0].quotas.code_review_weekly = { usedPercentage: 3, resetAt: new Date(NOW_MS + 86400_000).toISOString() };
-  status.limits[0].id = "limit-acme-42";
-  status.limits[0].internalNote = "acme cost center 42";
-  return status;
-}
+const sanitize = (value: unknown, options: Record<string, unknown> = {}) =>
+  sanitizeRecording(value, { secrets: [KEY], ...options });
 
 describe("recording schemas mirror the adapter's", () => {
-  it("lists exactly the fields of src/adapters/omniroute-schemas.ts", () => {
+  it("list exactly the fields, and the required ones, of src/adapters/omniroute-schemas.ts", () => {
     expect(specTree(STATUS_SCHEMA)).toEqual(zodTree(omniRouteStatusResponseSchema));
     expect(specTree(QUOTA_SCHEMA)).toEqual(zodTree(omniRouteQuotaResponseSchema));
     expect(recordingSchema("/v1/me/status")).toBe(STATUS_SCHEMA);
@@ -122,60 +96,105 @@ describe("recording schemas mirror the adapter's", () => {
 });
 
 describe("sanitizeRecording", () => {
-  it("drops unknown fields and aliases identifiers and free text of any type", () => {
-    const out = sanitizeRecording(privateStatus(), { secrets: [KEY] });
-    const text = JSON.stringify(out);
+  it("drops unknown fields and aliases identifiers of any type", () => {
+    const status = loadFixture("codex-status.json", NOW_MS);
+    status.generatedAt = "2026-12-17T21:59:00.000Z";
+    status.apiKey = { id: 4711, name: "acme-prod-codex" };
+    status.accountQuotas[0].label = "ja***@acme.example";
+    status.accountQuotas[0].connectionId = " conn-acme ";
+    status.limits[0].id = "limit-acme-42";
+    status.limits[0].internalNote = "acme cost center 42";
+    const out = sanitize(status);
     expect(out.generatedAt).toBeUndefined();
     expect(out.limits[0].internalNote).toBeUndefined();
-    expect(out.apiKey).toEqual({ id: "key-1", name: "key-2" });
+    expect(out.apiKey).toEqual({ id: 1, name: "key-1" });
     expect(out.accountQuotas[0].label).toBe("account-1");
     expect(out.accountQuotas[0].connectionId).toBe("conn-1");
-    // Numbers in identifier fields are aliased too.
-    const numeric = sanitizeRecording({ apiKey: { id: 4711 } }, { secrets: [KEY] });
-    expect(numeric.apiKey.id).toBe(1);
     expect(out.limits[0].id).toBe("limit-1");
-    expect(out.accountQuotas[0].plan).toBe("prolite");
-    for (const value of ["acme", "64ed222b", "4711", "ja***"]) expect(text).not.toContain(value);
+    expect(JSON.stringify(out)).not.toMatch(/acme|4711/u);
   });
 
-  it("keeps only listed enum values and public window names", () => {
+  it("keeps public values the way the adapter compares them, and aliases customer plans", () => {
     const status = loadFixture("codex-status.json", NOW_MS);
-    status.accountQuotas[0].plan = "acme_enterprise_2026";
-    status.accountQuotas[0].provider = "acme-proxy";
-    status.accountQuotas[0].reason = "upstream says: acme quota team 7";
-    status.accountQuotas[0].quotas["weekly acme-model-17 (7d)"] = { usedPercentage: 1 };
-    status.accountQuotas[0].quotas["claude-sonnet-4-5"] = { usedPercentage: 2 };
-    status.accountQuotas[0].quotas["claude-sonnet-4512"] = { usedPercentage: 3 };
-    status.limits[0].source = "acme_policy";
-    const out = sanitizeRecording(status, { secrets: [KEY] });
+    status.accountQuotas[0].provider = " Codex ";
+    status.limits[0].metric = "USD";
+    status.accountQuotas[0].plan = "Acme Gold 2026";
+    status.accountQuotas[0].reason = "upstream: acme team 7";
+    const out = sanitize(status);
+    expect(out.accountQuotas[0].provider).toBe("codex");
+    expect(out.limits[0].metric).toBe("usd");
     expect(out.accountQuotas[0].plan).toBe("plan-1");
-    expect(out.accountQuotas[0].provider).toBe("provider-1");
     expect(out.accountQuotas[0].reason).toBe("reason-1");
-    expect(Object.keys(out.accountQuotas[0].quotas).sort()).toEqual(
-      ["claude-sonnet-4-5", "code_review", "weekly", "window-1", "window-2"].sort(),
+    expect(sanitize({ accountQuotas: [{ provider: "claude", plan: "default_claude_max_20x" }] }).accountQuotas[0].plan).toBe(
+      "default_claude_max_20x",
     );
-    expect(out.limits[0].source).toBe("source-1");
-    expect(JSON.stringify(out)).not.toMatch(/acme|4512/u);
   });
 
-  it("keeps the public window names the adapter maps", () => {
-    for (const name of [
-      "session",
-      "weekly (7d)",
-      "weekly sonnet (7d)",
-      "gemini_weekly",
-      "claude_gpt_session",
-      "code_review_5h",
-      "spark_session",
-      "spark_weekly",
-      "reserve_weekly",
-      "claude-opus-4-1-thinking",
-    ]) {
-      expect(KNOWN_WINDOW.test(name), name).toBe(true);
+  it("re-serializes timestamps and drops invalid ones", () => {
+    const out = sanitize({
+      limits: [
+        { metric: "usd", window: "daily", limit: 1, used: 0, resetAt: "2099-01-01T00:00:00.123471108392651Z" },
+        { metric: "usd", window: "weekly", limit: 1, used: 0, resetAt: "2099-99-99T99:99:99.31415926Z" },
+      ],
+    });
+    expect(out.limits[0].resetAt).toBe("2099-01-01T00:00:00.123Z");
+    expect(out.limits[1].resetAt).toBeUndefined();
+  });
+
+  it.each([
+    ["an unlisted model version", { "claude-sonnet-0-7": { usedPercentage: 1 } }],
+    ["an unlisted model window name", { "weekly gpt-0.7-codex (7d)": { usedPercentage: 1 } }],
+    ["a private window name", { "weekly private-17 (7d)": { usedPercentage: 1 } }],
+  ])("refuses %s, naming the path but not the value", (_name, quotas) => {
+    const status = { accountQuotas: [{ provider: "claude", quotas }] };
+    expect(() => sanitize(status)).toThrow("unlisted window name at accountQuotas[0].quotas.<window name>");
+    try {
+      sanitize(status);
+    } catch (error) {
+      expect(String(error)).not.toMatch(/0-7|0\.7|private/u);
     }
-    for (const name of ["acme_weekly", "weekly 2026 (7d)", "claude-sonnet-123", "spark_acme"]) {
-      expect(KNOWN_WINDOW.test(name), name).toBe(false);
-    }
+  });
+
+  it("refuses unlisted enum values and missing required fields", () => {
+    expect(() => sanitize({ limits: [{ metric: "acme", window: "daily", limit: 1, used: 0 }] })).toThrow(
+      "unlisted value at limits[0].metric",
+    );
+    expect(() => sanitize({ accountQuotas: [{ provider: "acme-proxy" }] })).toThrow(
+      "unlisted value at accountQuotas[0].provider",
+    );
+    expect(() => sanitize({ limits: [{ metric: "usd", window: "daily", used: 0 }] })).toThrow(
+      "missing required field at limits[0].limit",
+    );
+    expect(() => sanitize({ success: true }, { schema: QUOTA_SCHEMA })).toThrow("missing required field at pools");
+    expect(() => sanitize("not an object")).toThrow("not a JSON object");
+  });
+
+  it("aliases model window ids and dimension names but keeps the share period", () => {
+    const quota = {
+      pools: [
+        {
+          weight: 50,
+          accounts: [
+            {
+              connectionId: "opus",
+              modelWindows: { windows: [{ id: "opus", label: "weekly opus (7d)", usedPercent: 3 }] },
+              dimensions: [
+                { name: "session (5h)", unit: "percent", yourShare: { status: "active", fairShare: 50, consumed: 5 } },
+                { id: "acme-weekly-dim", window: "7d", unit: "percent" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const out = sanitize(quota, { schema: QUOTA_SCHEMA });
+    const account = out.pools[0].accounts[0];
+    expect(account.connectionId).toBe("conn-1");
+    // One alias per value, whatever the field: the id "opus" equals the connection id.
+    expect(account.modelWindows.windows[0].id).toBe("conn-1");
+    expect(account.dimensions[0]).toMatchObject({ name: "dim-1", window: "5h" });
+    expect(account.dimensions[1]).toMatchObject({ id: "dim-2", window: "7d" });
+    expect(JSON.stringify(out)).not.toContain("acme");
   });
 
   it("gives a value one alias across /status and /quota in one run", () => {
@@ -184,123 +203,163 @@ describe("sanitizeRecording", () => {
     status.accountQuotas[0].connectionId = "conn-acme-claude";
     const quota = loadFixture("claude-quota.json", NOW_MS);
     quota.pools[0].accounts[0].connectionId = "conn-acme-claude";
-    const s = sanitizeRecording(status, { secrets: [KEY], aliases });
-    const q = sanitizeRecording(quota, { secrets: [KEY], schema: QUOTA_SCHEMA, aliases });
+    const s = sanitize(status, { aliases });
+    const q = sanitize(quota, { schema: QUOTA_SCHEMA, aliases });
     expect(s.accountQuotas[0].connectionId).toBe("conn-1");
     expect(q.pools[0].accounts[0].connectionId).toBe("conn-1");
-    expect(q.provider).toBeUndefined();
   });
 
   it("refuses a recording whose kept values equal a key", () => {
     const status = loadFixture("codex-status.json", NOW_MS);
     status.accountQuotas[0].plan = "ENTERPRISE";
-    expect(() => sanitizeRecording(status, { secrets: ["enterprise"] })).toThrow(
-      "recording still contains a key",
-    );
-    expect(() => assertPublishable('{"a":"Gateway.Example.com"}', [KEY], ["gateway.example.com"])).toThrow(
-      "host name",
-    );
-    expect(() => assertPublishable('{"a":"sk-live-abcdefgh"}', [KEY])).toThrow("token-like");
-    expect(() => assertPublishable('{"a":"x@y.example"}', [KEY])).toThrow("e-mail");
+    expect(() => sanitize(status, { secrets: ["enterprise"] })).toThrow("recording still contains a key");
   });
 });
 
-describe("recordings replay the same windows", () => {
-  const cases = [
-    ["codex", "codex", () => [privateStatus(), undefined]],
-    [
-      "claude-code",
-      "claude",
-      () => [loadFixture("claude-status.json", NOW_MS), loadFixture("claude-quota.json", NOW_MS)],
-    ],
-    ["acp-antigravity", "agy", () => [loadFixture("agy-status.json", NOW_MS), undefined]],
-  ] as const;
+describe("replayDifferences", () => {
+  const ok = (windows: unknown[], planLabel = "Max 5x · 7d $1.42") => ({
+    usage: { status: "ok", planLabel, windows },
+  });
+  const w = (label: string, extra: Record<string, unknown> = {}) => ({
+    id: label,
+    label,
+    kind: "custom",
+    model: null,
+    usedPercent: 50,
+    resetsAt: null,
+    cost: null,
+    ...extra,
+  });
 
-  it.each(cases)("%s", async (providerId, hint, load) => {
-    const [status, quota] = load();
-    const aliases = createAliasTable();
-    const recordedStatus = sanitizeRecording(status, { secrets: [KEY], aliases });
-    const recordedQuota =
-      quota === undefined
-        ? undefined
-        : sanitizeRecording(quota, { secrets: [KEY], schema: QUOTA_SCHEMA, aliases });
-    const t = target(providerId, hint);
-    const original = await collect(t, status, quota);
-    const replayed = await collect(t, recordedStatus, recordedQuota);
-    expect(original.usage.status).toBe("ok");
-    expect(replayShape(replayed)).toEqual(replayShape(original));
-    // Public window names only: the windows are identical, except ids derived
-    // from aliased identifiers (a limit's id).
-    const withoutIds = (r: typeof original) =>
-      r.usage.status === "ok" ? r.usage.windows.map(({ id: _id, ...w }) => w) : r;
-    expect(withoutIds(replayed)).toEqual(withoutIds(original));
-    expect(replayed.usage.planLabel).toBe(original.usage.planLabel);
+  it("notices a changed share period, a dropped cost, and a changed spend", () => {
+    expect(replayDifferences(ok([w("Share 5h")]), ok([w("Share 7d")]), [], NOW_MS)).toEqual(["windows"]);
+    expect(
+      replayDifferences(ok([w("Key 1d", { cost: { usedUsdCents: 500, limitUsdCents: 2000 } })]), ok([w("Key 1d")]), [], NOW_MS),
+    ).toEqual(["windows"]);
+    expect(replayDifferences(ok([], "Plan 1 · 7d $1.42"), ok([], "Plan 1 · 7d $1.43"), [], NOW_MS)).toEqual([
+      "plan label",
+    ]);
+  });
+
+  it("maps the original's identifiers to their aliases before comparing", () => {
+    expect(
+      replayDifferences(
+        ok([w("Share 5h · acme-pool", { id: "share:acme_pool" })]),
+        ok([w("Share 5h · pool-1", { id: "share:pool_1" })]),
+        [["acme-pool", "pool-1"]],
+        NOW_MS,
+      ),
+    ).toEqual([]);
+    expect(replayDifferences(ok([], "Acme Gold · 7d $99 · 7d $1.42"), ok([], "Plan 1 · 7d $1.42"), [], NOW_MS)).toEqual(
+      [],
+    );
   });
 });
 
-describe("recording through the proxy", () => {
-  async function withUpstream(
-    statusBody: unknown,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    run: (proxy: any, dir: string) => Promise<void>,
-    key = KEY,
-  ) {
-    const upstream = await startMockOmniRoute({ routes: { [key]: { status: { body: statusBody } } } });
-    const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "recording-")), "out");
-    tempDirs.push(path.dirname(dir));
+describe("recording and replay through the plugin in the fake host", () => {
+  const closers: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const close of closers.splice(0)) await close();
+  });
+
+  async function record(routes: Record<string, unknown>, keys: Record<string, string>) {
+    const upstream = await startMockOmniRoute({ routes });
+    closers.push(upstream.close);
+    const names = new Map<string, string>();
+    for (const [provider, key] of Object.entries(keys)) if (!names.has(key)) names.set(key, provider);
     const proxy = await startMockOmniRoute({
       upstream: upstream.baseUrl,
-      secrets: [key],
-      recordDir: dir,
-      recordNames: new Map([[key, "codex"]]),
+      secrets: Object.values(keys),
+      recordNames: names,
     });
-    try {
-      await run(proxy, dir);
-    } finally {
-      await proxy.close();
-      await upstream.close();
-    }
+    closers.push(proxy.close);
+    const server = await import("../server.js");
+    const original = await readThroughFakeHost(proxy.baseUrl, keys, server);
+    await proxy.settled();
+    proxy.stopRecording();
+    return { proxy, original, names, server };
   }
-  const get = (proxy: { baseUrl: string }, key = KEY) =>
-    fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${key}` } });
 
-  it("writes a sanitized 0600 file", async () => {
-    await withUpstream(privateStatus(), async (proxy, dir) => {
-      expect((await get(proxy)).status).toBe(200);
-      expect(proxy.recordErrors).toEqual([]);
-      expect(proxy.recorded).toEqual([{ key: KEY, url: "/v1/me/status", file: "codex-status.json" }]);
-      const file = path.join(dir, "codex-status.json");
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-      expect(fs.readFileSync(file, "utf8")).not.toMatch(/acme|sk-/u);
-      expect(fs.readdirSync(dir)).toEqual(["codex-status.json"]);
-    });
-  });
-
-  it("writes nothing and reports a refused recording", async () => {
-    // A key equal to a public value the recorder keeps: refused, not written.
-    const status = loadFixture("codex-status.json", NOW_MS);
-    status.accountQuotas[0].plan = "ENTERPRISE";
-    await withUpstream(
-      status,
-      async (proxy, dir) => {
-        expect((await get(proxy, "enterprise")).status).toBe(200);
-        expect(proxy.recorded).toEqual([]);
-        expect(proxy.recordErrors).toEqual(["/v1/me/status: recording still contains a key"]);
-        expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([]);
-      },
-      "enterprise",
+  it("replays the same readings for all three providers", async () => {
+    const keys = { codex: KEYS.codex, claude: KEYS.claude, antigravity: KEYS.antigravity };
+    const { proxy, original, server } = await record(ROUTES, keys);
+    expect(proxy.recordErrors).toEqual([]);
+    expect([...proxy.recordings.keys()].sort()).toEqual([
+      "antigravity-status.json",
+      "claude-claude-quota.json",
+      "claude-status.json",
+      "codex-status.json",
+    ]);
+    const replayed = await replayRecordings(
+      proxy.recordings,
+      { codex: "codex", claude: "claude", antigravity: "antigravity" },
+      server,
     );
+    for (const providerId of ["codex", "claude-code", "acp-antigravity"]) {
+      expect(original[providerId].usage.status).toBe("ok");
+      expect(
+        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.entries(), Date.now()),
+        providerId,
+      ).toEqual([]);
+    }
   });
 
-  it("aliases a key echoed in a window name", async () => {
-    const status = loadFixture("codex-status.json", NOW_MS);
-    status.accountQuotas[0].quotas = { [`weekly ${KEY}`]: { usedPercentage: 5 } };
-    await withUpstream(status, async (proxy, dir) => {
-      expect((await get(proxy)).status).toBe(200);
-      expect(proxy.recordErrors).toEqual([]);
-      const text = fs.readFileSync(path.join(dir, "codex-status.json"), "utf8");
-      expect(text).toContain('"window-1"');
-      expect(text).not.toMatch(/sk-|recorder/u);
-    });
+  it("records a key shared by two providers once", async () => {
+    const shared = KEYS.codex;
+    // Fixed timestamps: both providers read the same response.
+    const status = loadFixture("codex-status.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    const routes = {
+      [shared]: { status: { body: status }, quota: { codex: { http: 404 }, claude: { http: 404 } } },
+    };
+    const { proxy, original, server } = await record(routes, { codex: shared, claude: shared });
+    expect(proxy.recordErrors).toEqual([]);
+    expect([...proxy.recordings.keys()]).toEqual(["codex-status.json"]);
+    const replayed = await replayRecordings(proxy.recordings, { codex: "codex", claude: "codex" }, server);
+    for (const providerId of ["codex", "claude-code"]) {
+      expect(
+        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.entries(), Date.now()),
+      ).toEqual([]);
+    }
+  });
+
+  it("refuses a second endpoint with a private name, without its value", async () => {
+    const quota = loadFixture("claude-quota.json");
+    quota.pools[0].accounts[0].modelWindows.windows[0].label = "weekly private-17 (7d)";
+    const routes = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body: quota } } },
+    };
+    const { proxy } = await record(routes, { claude: KEYS.claude });
+    expect(proxy.recordErrors).toEqual([
+      "/v1/me/quota/claude: unlisted window name at pools[0].accounts[0].modelWindows.windows[0].label",
+    ]);
+    expect([...proxy.recordings.keys()]).toEqual(["claude-status.json"]);
+  });
+
+  it("refuses two different responses for one shared key", async () => {
+    let used = 30;
+    const body = () => {
+      const status = loadFixture("codex-status.json", NOW_MS);
+      status.accountQuotas[0].quotas.weekly.usedPercentage = used++;
+      return status;
+    };
+    const routes = {
+      [KEYS.codex]: { status: { body }, quota: { codex: { http: 404 }, claude: { http: 404 } } },
+    };
+    const { proxy } = await record(routes, { codex: KEYS.codex, claude: KEYS.codex });
+    expect(proxy.recordErrors).toEqual(["/v1/me/status: two responses for one key differ; run again"]);
+  });
+
+  it("reports a response that arrives after the recordings were checked", async () => {
+    const routes = { [KEYS.codex]: { status: { fixture: "codex-status.json" } } };
+    const { proxy } = await record(routes, { codex: KEYS.codex });
+    await fetch(`${proxy.baseUrl}/v1/me/status`, { headers: { authorization: `Bearer ${KEYS.codex}` } });
+    await proxy.settled();
+    expect(proxy.recordErrors).toEqual(["/v1/me/status: a response arrived after the recordings were checked"]);
+  });
+
+  it("never quotes an invalid response in its refusal", async () => {
+    const routes = { [KEYS.codex]: { status: { raw: `{"label":"ja@acme.example", ${KEYS.codex}` } } };
+    const { proxy } = await record(routes, { codex: KEYS.codex });
+    expect(proxy.recordErrors).toEqual(["/v1/me/status: the response is not valid JSON"]);
   });
 });
