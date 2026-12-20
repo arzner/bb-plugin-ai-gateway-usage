@@ -24,11 +24,11 @@ the latest release only.
    ```
 
    Before a release, also run `livecheck:bb` against a real gateway with
-   dedicated test keys (see the README). Put only a sanitized summary into
+   dedicated test keys (see [docs/LIVECHECK.md](LIVECHECK.md)). Put only a sanitized summary into
    the pull request: no URLs, host names or keys. A release that changes no
    runtime code (`src/`, `server.ts`, `package.json` dependencies) may waive
    the real-gateway check; say so in the PR.
-4. CI must be green.
+4. CI must be green (`check` and `livecheck`).
 
 ## Screenshots and repository images
 
@@ -127,7 +127,7 @@ thread names, or keys. Ship new images with a version bump:
 ## After the merge
 
 The maintainer squash-merges. On the push to `main` the `release` job runs
-after `check` passed for that commit: it creates the annotated tag `vX.Y.Z`
+after `check` and `livecheck` passed for that commit: it creates the annotated tag `vX.Y.Z`
 on that commit (or accepts an existing tag that is on `main` with the same
 version) and the GitHub release with the changelog section, unless that
 release exists already. Re-running the job is safe. Bump the version for

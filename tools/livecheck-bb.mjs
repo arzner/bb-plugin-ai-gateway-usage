@@ -15,6 +15,9 @@
  *   --bb-version <v>     bb-app version to run (default: the bb version of the
  *                        newest CHANGELOG.md entry)
  *   --bb-app <dir>       use this unpacked bb-app package instead of npm
+ *   --out <dir>          also write a Markdown report (report.md) of the run
+ *                        to <dir>, passed or failed, keys redacted (CI posts
+ *                        it as a pull request comment)
  *   --keep               leave the throwaway bb running and keep its data
  *                        (test gateway mode only) for npm run repo-images:
  *                        adds a demo project named after a random nonce and,
@@ -65,6 +68,7 @@ import {
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
@@ -84,6 +88,48 @@ import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.m
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
 import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
+
+// --out, read from the raw arguments before anything else can fail (the
+// network guard, option parsing): a failed report is written first and only
+// the final one replaces it, so a run that stops early never leaves an
+// earlier report. Given more than once, it is refused after parsing.
+const rawArgs = process.argv.slice(2);
+// Options end at `--`, as for parseArgs.
+const outArgs = (rawArgs.includes("--") ? rawArgs.slice(0, rawArgs.indexOf("--")) : rawArgs)
+  .flatMap((arg, i, all) => (arg === "--out" ? [all[i + 1]] : arg.startsWith("--out=") ? [arg.slice(6)] : []));
+const earlyOut = outArgs.length === 1 && outArgs[0] && !outArgs[0].startsWith("--") ? outArgs[0] : undefined;
+if (earlyOut) writeReportFile(earlyOut, "## Live check on a throwaway bb\n\n**Failed**: the run did not finish; see the CI log.\n");
+
+/**
+ * --out: report.md written atomically and owner-only. Every component of the
+ * directory's path that exists must be a real directory, not a symlink;
+ * missing ones are created (0700) one by one. The report is a new file (`wx`,
+ * 0600, never through an existing file or symlink), then renamed over
+ * report.md, which replaces a symlink there instead of following it.
+ */
+function writeReportFile(out, text) {
+  const dir = resolve(out);
+  let current = sep;
+  for (const part of dir.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      mkdirSync(current, { mode: 0o700 });
+      stat = lstatSync(current);
+    }
+    if (!stat.isDirectory()) throw new Error("--out: every component of the path must be a real directory");
+  }
+  const temporary = join(dir, `.report.md.${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temporary, join(dir, "report.md"));
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
 // effect when Node starts and would route global fetch() through HTTP_PROXY) and
@@ -113,8 +159,28 @@ const { values } = parseArgs({
     gateway: { type: "string" },
     "keys-file": { type: "string" },
     record: { type: "string" },
+    out: { type: "string" },
   },
 });
+
+/**
+ * --out: the final report: passed or failed and the summary lines, keys
+ * redacted. A failure is never described by its message (it may name local
+ * paths); the CI log has the details.
+ */
+function writeReport(failedRun) {
+  const text = [
+    "## Live check on a throwaway bb",
+    "",
+    failedRun ? "**Failed**: see the CI log for the reason." : "**Passed**",
+    "",
+    ...reportLines.map((line) => `- ${line}`),
+    "",
+  ].join("\n");
+  writeReportFile(earlyOut, redactKeys(text, keysInUse));
+}
+
+if (values.out !== undefined && values.out !== earlyOut) throw new Error("--out must be given once, with a directory");
 
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1024 || port > 65534) {
@@ -548,7 +614,11 @@ function describe(result) {
   return `ok${usage.planLabel ? ` [${usage.planLabel}]` : ""}: ${windows || "no windows"}`;
 }
 
+/** Every summary line of the run, for --out. */
+const reportLines = [];
+
 function summary(lines) {
+  reportLines.push(...lines);
   for (const line of lines) log(line);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(
@@ -826,6 +896,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 
 let failed = false;
+
 let gateway = null;
 try {
   for (const file of ["server.js", "server.meta.json"]) {
@@ -898,5 +969,6 @@ try {
     }
   }
   await gateway?.close();
+  if (values.out) writeReport(failed);
 }
 if (!exiting) process.exit(failed ? 1 : 0);
