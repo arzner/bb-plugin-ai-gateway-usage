@@ -50,8 +50,10 @@ function respond(res, reply) {
     res.end(reply.raw);
     return;
   }
+  // Load before writing the status, so a broken fixture can still answer 500.
+  const body = JSON.stringify(loadFixture(reply.fixture));
   res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify(loadFixture(reply.fixture)));
+  res.end(body);
 }
 
 /** OmniRoute's key-scoped self-service paths, the only ones the proxy forwards. */
