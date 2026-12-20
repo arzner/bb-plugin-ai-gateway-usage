@@ -28,6 +28,10 @@
  *   --keys-file <path>   0600 dotenv file with dedicated test keys:
  *                        OMNIROUTE_API_KEY (Codex), OMNIROUTE_CLAUDE_KEY
  *                        (Claude Code), GEMINI_API_KEY (Antigravity); any subset
+ *   --record <dir>       also write sanitized copies of the gateway's
+ *                        responses to <dir> (new or empty; files 0600), as a
+ *                        starting point for fixtures, and check that the
+ *                        built plugin shows the same windows from them
  *
  * Test gateway mode checks Codex and Antigravity readings from secret
  * settings, Claude Code from the fake HOME's standard discovery files, error
@@ -78,6 +82,7 @@ import {
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
+import { renamedWindows, replayRecordings, replayShape } from "./replay-recording.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
 // effect when Node starts and would route global fetch() through HTTP_PROXY) and
@@ -106,6 +111,7 @@ const { values } = parseArgs({
     keep: { type: "boolean", default: false },
     gateway: { type: "string" },
     "keys-file": { type: "string" },
+    record: { type: "string" },
   },
 });
 
@@ -125,6 +131,22 @@ if (values.keep && realMode) {
   // would later send the keys to whatever process takes over that port.
   throw new Error("--keep cannot be combined with --gateway");
 }
+if (values.record !== undefined && !realMode) {
+  throw new Error("--record needs --gateway and --keys-file");
+}
+const recordDir = values.record === undefined ? undefined : checkRecordDir(values.record);
+
+/** --record: a new directory, or an empty one, never inside the run's temporary files. */
+function checkRecordDir(dir) {
+  const full = resolve(dir);
+  if (existsSync(full)) {
+    const stat = lstatSync(full);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("--record must name a directory");
+    if (readdirSync(full).length > 0) throw new Error("--record must name a new or empty directory");
+  }
+  return full;
+}
+
 /** Every key this run may handle; redacted from everything the script prints. */
 let keysInUse = Object.values(KEYS);
 const log = (...args) =>
@@ -636,7 +658,51 @@ async function checkRealGateway(keys, proxy) {
   const served = [...proxy.served].map((key) => secrets.indexOf(key)).sort();
   const expectedKeys = [...new Set(secrets)].map((key) => secrets.indexOf(key)).sort();
   assert.deepEqual(served, expectedKeys, "every key in --keys-file must itself read /v1/me/status successfully");
+  if (recordDir) await checkRecordings(keys, proxy, results, lines);
   summary(lines);
+}
+
+/**
+ * --record: every unique key has its sanitized /v1/me/status, nothing was
+ * refused, and the built plugin shows the same windows from the recordings.
+ */
+async function checkRecordings(keys, proxy, results, lines) {
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
+  const names = recordingNames(keys);
+  const statusFiles = proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.file).sort();
+  assert.deepEqual(
+    statusFiles,
+    [...new Set(names.values())].map((name) => `${name}-status.json`).sort(),
+    "every key must have its /v1/me/status recorded",
+  );
+  const recordings = {};
+  for (const provider of Object.keys(PROVIDER_IDS)) {
+    if (keys[provider]) recordings[provider] = names.get(keys[provider]);
+  }
+  const replayed = await replayRecordings(recordDir, recordings, await import("../dist/server.js"));
+  for (const { resource, result } of results) {
+    const replay = replayed[resource.providerId];
+    assert.deepEqual(
+      replayShape(replay),
+      replayShape(result),
+      `${resource.providerId}: the recording must replay the same windows`,
+    );
+    const renamed = renamedWindows(result, replay);
+    lines.push(
+      `${resource.providerId}: recording replays the same windows${renamed > 0 ? ` (${renamed} name(s) aliased)` : ""}`,
+    );
+  }
+  lines.push(`${proxy.recorded.length} sanitized recording(s) in ${recordDir}`);
+}
+
+/** Recording name of each unique key: its first provider in the keys file. */
+function recordingNames(keys) {
+  const names = new Map();
+  for (const provider of Object.keys(PROVIDER_IDS)) {
+    const key = keys[provider];
+    if (key && !names.has(key)) names.set(key, provider);
+  }
+  return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +797,11 @@ try {
     // The plugin talks to a local proxy that forwards only OmniRoute's
     // self-service paths to the real gateway, never follows redirects, and
     // refuses any key that is not in the keys file.
-    gateway = await startMockOmniRoute({ upstream: gatewayUrl, secrets: keysInUse });
+    gateway = await startMockOmniRoute({
+      upstream: gatewayUrl,
+      secrets: keysInUse,
+      ...(recordDir ? { recordDir, recordNames: recordingNames(keys) } : {}),
+    });
   } else {
     gateway = await startMockOmniRoute({ routes: ROUTES });
   }
