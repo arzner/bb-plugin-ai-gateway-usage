@@ -2,6 +2,13 @@
 
 Each release notes the BB version it was verified against.
 
+## 0.1.1 (bb 0.52.0)
+
+- Marketplace screenshots (`bbMarketplace.screenshots`, 1440x900): the Provider usage card with Codex, Claude Code, and Antigravity readings through the gateway, the Claude Code tab with Quota Share slices and the key's 7d spend, failed readings shown as such (never as `0%`), and the plugin's settings with masked keys.
+- README hero and Screenshots section, and a 1280x640 GitHub social preview (`docs/social-preview.png`).
+- `npm run repo-images` captures all of them from the throwaway bb that `npm run livecheck:bb -- --keep` leaves running, never from any other bb: a `0600` marker with a random nonce identifies that bb, the bb CLI and headless Chrome reach it only through a loopback guard proxy that refuses redirects and other destinations, and every frame passes a text preflight for private values before and after capture (see [docs/RELEASE.md](docs/RELEASE.md)).
+- `npm run livecheck:bb -- --keep` keeps bb only when every check passed and bb still serves; otherwise bb is stopped and its directory removed.
+
 ## 0.1.0 (bb 0.52.0)
 
 - Initial headless BB plugin (`ai-gateway-usage`) integrating with BB's built-in **Provider usage** card via `provider-usage.v1` (`scope: { kind: "shared" }`).

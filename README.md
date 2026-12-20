@@ -1,5 +1,7 @@
 # AI Gateway Usage (`bb-plugin-ai-gateway-usage`)
 
+![The Provider usage card of each provider tab: Codex, Claude Code, and Antigravity windows, quota shares, and key spend through an AI gateway](docs/hero.png)
+
 Show AI gateway subscription windows, quota shares, and virtual-key spend directly in BB's built-in **Provider usage** card (`provider-usage.v1`).
 
 When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect through a central AI gateway using virtual API keys instead of host-local upstream OAuth tokens, BB's built-in local CLI collectors report `unauthenticated`. **AI Gateway Usage** bridges that gap natively through BB's `provider-usage.v1` contract — without cluttering the sidebar footer with duplicate icons and without placing gateway admin credentials on client machines.
@@ -15,6 +17,17 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
   - Server-side BB secret settings (`secret: true`) plus optional zero-config local discovery of `0600` runtime files (`lstat` + `O_NOFOLLOW` + UID and symlink verification across the file and parent path segments).
   - Strict Zod boundary parsing, explicit `15s` request timeouts, `60s` in-memory caching with `5s` anti-burst refresh floor, in-flight request deduplication, past-reset timestamp normalization (`resetsAt: null`), and actionable error states (never reporting missing or failed quota readings as `0%`).
 - **Modular multi-gateway core**: Built around `GatewayUsageAdapter` and `GatewayAdapterRegistry` so future adapters (`LiteLLM`, `OpenRouter`, etc.) render side-by-side inside the same shared source.
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![The Provider usage card with Codex, Claude Code, and Antigravity readings through AI Gateway](screenshots/provider-usage.png) | ![The Claude Code tab: subscription windows, Quota Share slices, and the key's 7d spend](screenshots/quota-shares.png) |
+| All accounts: subscription windows, key budgets, and weekly spend per provider | Claude Code: `Share 5h` / `Share 7d` pool slices and the `Key 7d` budget with its spend |
+| ![A revoked Codex key and an Antigravity gateway error, shown as such and never as 0%](screenshots/failed-readings.png) | ![The plugin's settings with https://gateway.example.com and masked keys](screenshots/plugin-settings.png) |
+| A revoked key and a gateway error are reported as such, never as `0%` | Settings: gateway URL and masked secret virtual keys |
+
+The images come from a throwaway bb with a local demo gateway; `npm run repo-images` captures them (see [docs/RELEASE.md](docs/RELEASE.md)).
 
 ## Installation
 
@@ -105,7 +118,7 @@ Three levels of checks:
 
 The test gateway (`tools/mock-omniroute.mjs`) serves fixtures from `tests/fixtures/omniroute/`: Codex, Claude Code, and Antigravity windows, plus 401, 500, non-JSON, and out-of-range responses that must never show as `0%` (with an in-range twin of the out-of-range payload that must succeed).
 
-`livecheck:bb` starts bb (by default the version named in the newest `CHANGELOG.md` entry) on ports `39906`/`39907` with a temporary data directory and a fake `HOME` (provider variables such as `CODEX_HOME` and `OPENAI_*` are not passed through), installs the plugin from the checkout, and reads every resource with `bb plugin rpc call`. Codex and Antigravity keys come from secret settings, the Claude Code key only from the fake `HOME`'s standard discovery files, and the error scenarios from `0600` key files. It checks that no key appears in RPC output, plugin settings, plugin logs, or any log under bb's data directory, and deletes the fake `HOME` on every exit path, including signals. It refuses ports `38886`/`38887` (the bb you work in). Options: `--port`, `--bb-version`, `--bb-app`, `--keep` (test gateway only).
+`livecheck:bb` starts bb (by default the version named in the newest `CHANGELOG.md` entry) on ports `39906`/`39907` with a temporary data directory and a fake `HOME` (provider variables such as `CODEX_HOME` and `OPENAI_*` are not passed through), installs the plugin from the checkout, and reads every resource with `bb plugin rpc call`. Codex and Antigravity keys come from secret settings, the Claude Code key only from the fake `HOME`'s standard discovery files, and the error scenarios from `0600` key files. It checks that no key appears in RPC output, plugin settings, plugin logs, or any log under bb's data directory, and deletes the fake `HOME` on every exit path, including signals. It refuses ports `38886`/`38887` (the bb you work in). Options: `--port`, `--bb-version`, `--bb-app`, `--keep` (test gateway only: once every check passed, leaves bb running with a demo project and writes `livecheck-report/kept-bb.json` for `npm run repo-images`; a failed run stops bb as usual).
 
 For the real-gateway mode, create dedicated key-scoped test keys in OmniRoute (`self:usage`, optionally `self:account-quota`, a minimal budget, nothing else) and put them in a `0600` dotenv file outside the repository: `OMNIROUTE_API_KEY` (Codex), `OMNIROUTE_CLAUDE_KEY` (Claude Code), `GEMINI_API_KEY` (Antigravity), any subset. The keys file is read like the plugin reads key files (no symlinks, private path, checked on the open descriptor), and the keys go into the fake `HOME`'s discovery files, never onto a command line. Every key must read usage successfully, or the run fails. The keys file takes bare `NAME=value` lines only, so the checked key is exactly the key sent. The plugin talks to the gateway through a local proxy that forwards only `/v1/me/status` and `/v1/me/quota/<provider>`, only with keys from the file, and never follows redirects; `--gateway` may not use a port of a bb on this machine. A key found anywhere in the output (also reformatted, for example in a plan label) fails the run without printing it.
 

@@ -16,7 +16,11 @@
  *                        newest CHANGELOG.md entry)
  *   --bb-app <dir>       use this unpacked bb-app package instead of npm
  *   --keep               leave the throwaway bb running and keep its data
- *                        (test gateway mode only)
+ *                        (test gateway mode only) for npm run repo-images:
+ *                        adds a demo project named after a random nonce and,
+ *                        once everything passed and bb still serves, writes
+ *                        livecheck-report/kept-bb.json (0600); otherwise bb
+ *                        is stopped and its directory removed
  *
  * Real gateway mode (local only, never in CI):
  *   --gateway <url>      OmniRoute origin to check against instead of the test
@@ -71,6 +75,7 @@ import {
   verifyCodex,
   verifyKeyFileTarget,
 } from "./livecheck-scenarios.mjs";
+import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -243,6 +248,18 @@ function readKeysFile(file) {
 const base = `http://127.0.0.1:${port}`;
 let bb = null;
 let work = null;
+
+/**
+ * --keep: a random nonce in the demo project's name and in the marker, so
+ * tools/repo-images.mjs can tell this bb from any other before it writes.
+ */
+const keepNonce = keptNonce();
+const DEMO_PROJECT = keptProjectName(keepNonce);
+const MARKER = join(ROOT, "livecheck-report", KEPT_MARKER);
+/** Set once the demo project exists: only then may --keep keep bb. */
+let demoProjectCreated = false;
+/** Set once bb was kept and its marker written: nothing stops it any more. */
+let kept = false;
 
 /** Variables that could point bb or its providers at real accounts or config. */
 const ISOLATED_ENV = /^(BB_|CODEX_|CLAUDE_|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_|OMNIROUTE_|XDG_CONFIG_|XDG_DATA_|XDG_STATE_)/u;
@@ -595,10 +612,70 @@ async function checkRealGateway(keys, proxy) {
 
 // ---------------------------------------------------------------------------
 
+/** The demo project of a kept bb: a git repository in the run's directory. */
+async function createDemoProject() {
+  const repo = join(work, "demo");
+  mkdirSync(repo, { mode: 0o700 });
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=Live check", "-c", "user.email=livecheck@example.com", ...args], {
+      cwd: repo,
+      env: { ...testEnv(), GIT_CONFIG_NOSYSTEM: "1" },
+      stdio: "ignore",
+    });
+  git("init", "-q");
+  writeFileSync(join(repo, "README.md"), "# Demo\n\nA tiny project for the live check.\n");
+  git("add", "README.md");
+  git("commit", "-qm", "Initial commit");
+  // The host daemon connects a little after the server answers.
+  let machine;
+  for (let second = 0; second < 60 && machine === undefined; second += 1) {
+    const machines = await bbJson(["machine", "list"]);
+    machine = machines.find((entry) => entry.status === "connected")?.id;
+    if (machine === undefined) await sleep(1000);
+  }
+  assert.ok(typeof machine === "string", "the throwaway bb has no connected machine");
+  const project = await bbJson(["project", "create", "--name", DEMO_PROJECT, "--root", repo, "--machine", machine]);
+  assert.ok(typeof project.id === "string" && project.id !== "", "bb project create returned no id");
+  demoProjectCreated = true;
+  log(`--keep: demo project ${DEMO_PROJECT}`);
+}
+
+/**
+ * The end of a passed --keep run: write the marker if bb still serves, or
+ * stop bb and remove its directory. Returns true when bb was kept.
+ */
+async function keepBb() {
+  const launcher = bb;
+  const serving = {
+    base,
+    dataDir: launcher.dataDir,
+    get launcherExited() {
+      return launcher.exited === null ? null : String(launcher.exited);
+    },
+    stop: shutdown,
+  };
+  try {
+    mkdirSync(dirname(MARKER), { recursive: true, mode: 0o700 });
+  } catch {} // keepOrStop() then fails to write and stops bb.
+  const result = await keepOrStop(serving, MARKER, {
+    version: 1,
+    base,
+    port,
+    work,
+    dataDir: launcher.dataDir,
+    home: launcher.home,
+    app: launcher.app,
+    nonce: keepNonce,
+    project: { name: DEMO_PROJECT, path: join(work, "demo") },
+  });
+  for (const problem of result.problems) console.error(`[livecheck:bb] ${problem}`);
+  return result.kept;
+}
+
 let exiting = false;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, () => {
-    if (exiting) return;
+    if (exiting || kept) return;
     exiting = true;
     shutdown().finally(() => process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGTERM" ? 15 : 1)));
   });
@@ -622,6 +699,7 @@ try {
     gateway = await startMockOmniRoute({ routes: ROUTES });
   }
   await startBb();
+  if (values.keep) await createDemoProject();
 
   // Keys for local discovery go into the fake HOME before the plugin starts,
   // never onto a command line.
@@ -647,10 +725,19 @@ try {
     console.error(redactKeys(readFileSync(bb.logPath, "utf8").split("\n").slice(-10).join("\n"), keysInUse));
   }
 } finally {
-  if (values.keep && bb && !exiting) {
-    log(`bb is still running on ${base}; stop it with: node ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
-  } else if (!(await shutdown())) {
-    failed = true;
+  if (values.keep && bb && !exiting && !failed && demoProjectCreated) {
+    if (await keepBb()) {
+      kept = true;
+      log(`bb is still running on ${base} (data in ${work}); the test gateway ends with this run`);
+      log(`marker for npm run repo-images: ${MARKER}`);
+      // A clean environment: BB_CLI would re-exec into the working bb's CLI.
+      log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+    } else {
+      failed = true;
+    }
+  } else {
+    if (values.keep && bb && !exiting) log("--keep: the run failed, so bb is stopped and no marker is written");
+    if (!(await shutdown())) failed = true;
   }
   await gateway?.close();
 }

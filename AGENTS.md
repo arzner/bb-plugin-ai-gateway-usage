@@ -59,6 +59,10 @@ npm run livecheck            # built plugin in the SDK's fake host, test gateway
 npm run livecheck:bb         # plugin installed into a throwaway bb, test gateway
 ```
 
+Marketplace screenshots and repository images: `npm run livecheck:bb -- --keep`,
+then `npm run repo-images` (see `docs/RELEASE.md`); look at every PNG before
+committing it.
+
 `livecheck:bb` starts bb on ports `39906`/`39907` (next to the i18n live check
 on `39886`/`39887`) with its own data directory and a fake `HOME`, so it never
 reads this machine's real gateway keys. It needs real loopback listeners: run
