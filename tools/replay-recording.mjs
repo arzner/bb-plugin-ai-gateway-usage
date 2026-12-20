@@ -79,23 +79,62 @@ function spendOf(planLabel) {
   return /(?:^| · )(7d ≥?\$[\d.]+)$/u.exec(planLabel ?? "")?.[1] ?? null;
 }
 
-/** The public part of a window label: its first word and its periods. */
-function labelSignature(label) {
-  return [label.split(/\s+/u)[0] ?? "", ...(label.match(/(?<![A-Za-z0-9])\d+[hdm](?![A-Za-z0-9])/gu) ?? [])];
+/** The plan part of a plan label, without the spend. */
+function planPartOf(planLabel) {
+  const spend = spendOf(planLabel);
+  const plan = spend === null ? (planLabel ?? "") : (planLabel ?? "").slice(0, -spend.length).replace(/ · $/u, "");
+  return plan;
+}
+
+function slugify(value) {
+  const slug = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "_")
+    .replace(/^_+|_+$/gu, "");
+  return slug.length > 0 ? slug : "item";
+}
+
+const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/**
+ * Map a replayed text back to the original's identifiers: every alias (`pool-x1`,
+ * 9001, …; in ids also in slug form) becomes the raw value it replaced. The
+ * aliases are distinct from anything the adapter writes itself, so nothing
+ * else is touched.
+ */
+function unalias(text, reverse, isId) {
+  if (typeof text !== "string") return text;
+  let out = text;
+  const entries = [...reverse].sort((a, b) => b[0].length - a[0].length);
+  for (const [alias, raw] of entries) {
+    const numeric = /^\d+$/u.test(alias);
+    const from = isId && !numeric ? slugify(alias) : alias;
+    const to = isId && !numeric ? slugify(raw) : raw;
+    const pattern = numeric
+      ? new RegExp(`(?<![0-9])${escape(from)}(?![0-9])`, "gu")
+      : new RegExp(`(?<![A-Za-z0-9])${escape(from)}(?![A-Za-z0-9])`, "giu");
+    out = out.replace(pattern, () => to);
+  }
+  return out;
+}
+
+/** Whether a shown plan name is an alias (`Plan-x1`, `9001`). */
+function isAliasedPlan(plan) {
+  return /^[a-z]+-x\d+$/iu.test(plan) || /^9\d{3,}$/u.test(plan);
 }
 
 /**
  * Differences between an original reading and its replay.
  *
- * Window ids and whole labels are not compared: parts of them come from
- * identifiers the sanitizer replaced, so they differ by design. What a window
- * means is compared exactly, as a multiset (order may follow the replaced
- * names): kind, model, percentage, reset, cost, and the public part of the
- * label, its first word and its periods (`Share 5h …` -> `Share`, `5h`). The plan label is compared exactly unless the
- * plan was replaced (`planAliased`); then only its spend is. Reset times at or
- * before `nowMs` count as elapsed (null) on both sides.
+ * The replay's aliases are first mapped back to the raw values they replaced
+ * (`reverse`: alias -> raw, from the run's alias table); then the status and
+ * every window (id, label, kind, model, percentage, reset, cost) must be
+ * exactly the same, as a multiset. The plan label must be the same unless the
+ * replay shows an aliased plan; then only its spend is compared. Reset times
+ * at or before `nowMs` count as elapsed (null) on both sides.
  */
-export function replayDifferences(original, replayed, { planAliased = false } = {}, nowMs = Date.now()) {
+export function replayDifferences(original, replayed, reverse = new Map(), nowMs = Date.now()) {
   const diffs = [];
   const status = (r) => r?.usage?.status ?? "missing";
   if (status(original) !== status(replayed)) {
@@ -104,18 +143,24 @@ export function replayDifferences(original, replayed, { planAliased = false } = 
   }
   const planA = original.usage.planLabel ?? null;
   const planB = replayed.usage.planLabel ?? null;
-  if (planAliased ? spendOf(planA) !== spendOf(planB) : planA !== planB) {
+  if (isAliasedPlan(planPartOf(planB)) ? spendOf(planA) !== spendOf(planB) : planA !== planB) {
     diffs.push("plan label");
   }
   if (status(original) === "ok") {
     const resets = (value) => (value !== null && Date.parse(value) <= nowMs ? null : value);
-    const meaning = (result) =>
+    const windows = (result, map) =>
       result.usage.windows
         .map((w) =>
-          JSON.stringify([labelSignature(w.label), w.kind, w.model, w.usedPercent, resets(w.resetsAt), w.cost?.usedUsdCents ?? null, w.cost?.limitUsdCents ?? null]),
+          JSON.stringify({
+            ...w,
+            id: map ? unalias(w.id, reverse, true) : w.id,
+            label: map ? unalias(w.label, reverse, false) : w.label,
+            model: map ? unalias(w.model, reverse, false) : w.model,
+            resetsAt: resets(w.resetsAt),
+          }),
         )
         .sort();
-    if (JSON.stringify(meaning(original)) !== JSON.stringify(meaning(replayed))) diffs.push("windows");
+    if (JSON.stringify(windows(original, false)) !== JSON.stringify(windows(replayed, true))) diffs.push("windows");
   }
   return diffs;
 }

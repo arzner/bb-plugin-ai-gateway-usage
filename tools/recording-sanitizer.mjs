@@ -10,15 +10,15 @@
  * - numbers and booleans are kept where the schema expects them; timestamps
  *   are re-serialized from the parsed date (`toISOString()`), never copied;
  * - identifiers and free text of any type (ids, names, labels, connection
- *   ids, pool names, slots, scope values) always become aliases (`conn-1`,
- *   `pool-1`; numbers become numbers) from one alias table per run, so a value
+ *   ids, pool names, slots, scope values) always become aliases (`conn-x1`,
+ *   `pool-x1`; numbers from 9001) from one alias table per run, so a value
  *   seen in /v1/me/status and /v1/me/quota/<provider> keeps one alias;
  * - fields the adapter reads meaning from (providers, metrics, windows, units,
  *   sources, share status, quota window names, model window labels, …) keep
  *   only values from explicit lists, the way the adapter compares them;
  *   any other value refuses the whole recording, naming the field's path but
  *   never the value. The plan is the exception: a customer's plan name only
- *   names the badge, so it becomes an alias (`plan-1`);
+ *   names the badge, so it becomes an alias (`plan-x1`);
  * - a pool dimension's share period is derived the way the adapter derives
  *   it and written to `window` (`5h`, `7d`, `1d`), its names become aliases.
  *
@@ -288,16 +288,6 @@ const ADAPTER_SCHEMAS = new Map([
   [QUOTA_SCHEMA, omniRouteQuotaResponseSchema],
 ]);
 
-/**
- * Whether a sanitized /v1/me/status recording replaced a plan name: any plan
- * that is not a listed public plan is an alias.
- */
-export function planWasAliased(statusRecording) {
-  return (statusRecording?.accountQuotas ?? []).some(
-    (quota) => quota.plan !== undefined && quota.plan !== null && !(typeof quota.plan === "string" && PLANS.values.has(quota.plan)),
-  );
-}
-
 /** The recording schema for an OmniRoute path, or null when it is not recorded. */
 export function recordingSchema(path) {
   if (path === "/v1/me/status") return STATUS_SCHEMA;
@@ -309,14 +299,20 @@ export function recordingSchema(path) {
 // Aliases
 // ---------------------------------------------------------------------------
 
+/** First numeric alias: far from the small numbers the adapter uses itself (slots). */
+export const FIRST_NUMBER_ALIAS = 9001;
+
 /**
  * A new alias table for one run. `alias(raw, prefix)` gives every distinct
  * value one alias: strings are compared trimmed (as the adapter does), an
- * empty string stays empty, numbers get the next free number.
+ * empty string stays empty. String aliases look like `pool-x1`, numbers count
+ * up from 9001: both are distinct from anything the adapter writes itself, so
+ * a replay can map them back (`reverse()`: alias -> raw, as strings).
  */
 export function createAliasTable() {
   const table = new Map();
-  let nextNumber = 1;
+  const reverse = new Map();
+  let nextNumber = FIRST_NUMBER_ALIAS;
   const counters = new Map();
   return {
     alias(raw, prefix) {
@@ -324,15 +320,21 @@ export function createAliasTable() {
       const value = typeof raw === "string" ? raw.trim() : raw;
       const id = `${typeof value}:${JSON.stringify(value)}`;
       if (!table.has(id)) {
+        let alias;
         if (typeof value === "number") {
-          table.set(id, nextNumber++);
+          alias = nextNumber++;
         } else {
           const n = (counters.get(prefix) ?? 0) + 1;
           counters.set(prefix, n);
-          table.set(id, `${prefix}-${n}`);
+          alias = `${prefix}-x${n}`;
         }
+        table.set(id, alias);
+        reverse.set(String(alias), String(value));
       }
       return table.get(id);
+    },
+    reverse() {
+      return new Map(reverse);
     },
   };
 }

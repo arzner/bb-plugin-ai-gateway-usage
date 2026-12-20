@@ -12,7 +12,6 @@ import { loadFixture, startMockOmniRoute } from "../tools/mock-omniroute.mjs";
 import {
   createAliasTable,
   DIMENSION_FIELDS,
-  planWasAliased,
   QUOTA_SCHEMA,
   recordingSchema,
   sanitizeRecording,
@@ -108,10 +107,10 @@ describe("sanitizeRecording", () => {
     const out = sanitize(status);
     expect(out.generatedAt).toBeUndefined();
     expect(out.limits[0].internalNote).toBeUndefined();
-    expect(out.apiKey).toEqual({ id: "key-1", name: "key-2" });
-    expect(out.accountQuotas[0].label).toBe("account-1");
-    expect(out.accountQuotas[0].connectionId).toBe("conn-1");
-    expect(out.limits[0].id).toBe("limit-1");
+    expect(out.apiKey).toEqual({ id: "key-x1", name: "key-x2" });
+    expect(out.accountQuotas[0].label).toBe("account-x1");
+    expect(out.accountQuotas[0].connectionId).toBe("conn-x1");
+    expect(out.limits[0].id).toBe("limit-x1");
     expect(JSON.stringify(out)).not.toMatch(/acme|4711/u);
   });
 
@@ -124,8 +123,8 @@ describe("sanitizeRecording", () => {
     const out = sanitize(status);
     expect(out.accountQuotas[0].provider).toBe("codex");
     expect(out.limits[0].metric).toBe("usd");
-    expect(out.accountQuotas[0].plan).toBe("plan-1");
-    expect(out.accountQuotas[0].reason).toBe("reason-1");
+    expect(out.accountQuotas[0].plan).toBe("plan-x1");
+    expect(out.accountQuotas[0].reason).toBe("reason-x1");
     expect(sanitize({ accountQuotas: [{ provider: "claude", plan: "default_claude_max_20x" }] }).accountQuotas[0].plan).toBe(
       "default_claude_max_20x",
     );
@@ -193,11 +192,11 @@ describe("sanitizeRecording", () => {
     };
     const out = sanitize(quota, { schema: QUOTA_SCHEMA });
     const account = out.pools[0].accounts[0];
-    expect(account.connectionId).toBe("conn-1");
+    expect(account.connectionId).toBe("conn-x1");
     // One alias per value, whatever the field: the id "opus" equals the connection id.
-    expect(account.modelWindows.windows[0].id).toBe("conn-1");
-    expect(account.dimensions[0]).toMatchObject({ name: "dim-1", window: "5h" });
-    expect(account.dimensions[1]).toMatchObject({ id: "dim-2", window: "7d" });
+    expect(account.modelWindows.windows[0].id).toBe("conn-x1");
+    expect(account.dimensions[0]).toMatchObject({ name: "dim-x1", window: "5h" });
+    expect(account.dimensions[1]).toMatchObject({ id: "dim-x2", window: "7d" });
     expect(JSON.stringify(out)).not.toContain("acme");
   });
 
@@ -209,8 +208,8 @@ describe("sanitizeRecording", () => {
     quota.pools[0].accounts[0].connectionId = "conn-acme-claude";
     const s = sanitize(status, { aliases });
     const q = sanitize(quota, { schema: QUOTA_SCHEMA, aliases });
-    expect(s.accountQuotas[0].connectionId).toBe("conn-1");
-    expect(q.pools[0].accounts[0].connectionId).toBe("conn-1");
+    expect(s.accountQuotas[0].connectionId).toBe("conn-x1");
+    expect(q.pools[0].accounts[0].connectionId).toBe("conn-x1");
   });
 
   it("refuses a recording whose kept values equal a key", () => {
@@ -235,47 +234,75 @@ describe("replayDifferences", () => {
     ...extra,
   });
 
-  it("notices a changed share period, a dropped cost, and a changed spend", () => {
-    expect(replayDifferences(ok([w("Share 5h")]), ok([w("Share 7d")]), {}, NOW_MS)).toEqual(["windows"]);
+  const none = new Map<string, string>();
+
+  it("notices a changed share period, metric, model, cost, or spend", () => {
+    expect(replayDifferences(ok([w("Share 5h")]), ok([w("Share 7d")]), none, NOW_MS)).toEqual(["windows"]);
     expect(
-      replayDifferences(ok([w("Key 1d", { cost: { usedUsdCents: 500, limitUsdCents: 2000 } })]), ok([w("Key 1d")]), {}, NOW_MS),
+      replayDifferences(
+        ok([w("Key 7d in", { usedPercent: 30 }), w("Key 7d out", { usedPercent: 70 })]),
+        ok([w("Key 7d in", { usedPercent: 70 }), w("Key 7d out", { usedPercent: 30 })]),
+        none,
+        NOW_MS,
+      ),
+    ).toEqual(["windows"]);
+    expect(replayDifferences(ok([w("Key 1d tok")]), ok([w("Key 1d req")]), none, NOW_MS)).toEqual(["windows"]);
+    expect(
+      replayDifferences(ok([w("Key 1d", { cost: { usedUsdCents: 500, limitUsdCents: 2000 } })]), ok([w("Key 1d")]), none, NOW_MS),
     ).toEqual(["windows"]);
     expect(
-      replayDifferences(ok([], "Plan 1 · 7d $1.42"), ok([], "Plan 1 · 7d $1.43"), { planAliased: true }, NOW_MS),
+      replayDifferences(ok([], "Plan-x1 · 7d $1.42"), ok([], "Plan-x1 · 7d $1.43"), none, NOW_MS),
     ).toEqual(["plan label"]);
-    expect(replayDifferences(ok([], "Max 5x · 7d $1.42"), ok([], "Max 20x · 7d $1.42"), {}, NOW_MS)).toEqual([
+    expect(replayDifferences(ok([], "Prolite · 7d $0.26"), ok([], "Plus · 7d $0.26"), none, NOW_MS)).toEqual([
       "plan label",
     ]);
   });
 
-  it("ignores names that came from replaced identifiers, in ids, labels, and order", () => {
+  it("maps aliases back to the values they replaced, and nothing else", () => {
+    const reverse = new Map([
+      ["pool-x1", "east-5h"],
+      ["pool-x2", "west"],
+      ["9001", "7"],
+      ["9002", "13"],
+      ["limit-x1", "budget"],
+    ]);
     expect(
       replayDifferences(
-        ok([w("Share 5h acme-pool#7", { id: "share:acme_pool:s7:5h" }), w("Key 1d", { id: "limit:budget" })]),
-        ok([w("Key 1d", { id: "limit:limit_1" }), w("Share 5h pool-1#1", { id: "share:pool_1:s1:5h" })]),
-        {},
+        ok([
+          w("Sonnet east-5h#7", { id: "model:east_5h:s7:weekly_sonnet_7d", model: "Sonnet east-5h#7" }),
+          w("Share 7d west#13", { id: "share:west:s13:7d" }),
+          w("Key 1d", { id: "limit:budget" }),
+        ]),
+        ok([
+          w("Key 1d", { id: "limit:limit_x1" }),
+          w("Share 7d pool-x2#9002", { id: "share:pool_x2:s9002:7d" }),
+          w("Sonnet pool-x1#9001", { id: "model:pool_x1:s9001:weekly_sonnet_7d", model: "Sonnet pool-x1#9001" }),
+        ]),
+        reverse,
         NOW_MS,
       ),
     ).toEqual([]);
-    // A public window id that equals a replaced dimension name stays as it is.
+    // Two accounts merged into one slot do not map back.
     expect(
-      replayDifferences(ok([w("Session (5h)", { id: "session_5h" })]), ok([w("Session (5h)", { id: "session_5h" })]), {}, NOW_MS),
-    ).toEqual([]);
+      replayDifferences(
+        ok([w("Share 5h #1", { id: "share:p:s1:5h" }), w("Share 7d #7", { id: "share:p:s7:7d" })]),
+        ok([w("Share 5h #1", { id: "share:p:s1:5h" }), w("Share 7d #1", { id: "share:p:s1:7d" })]),
+        new Map([["1", "7"]]),
+        NOW_MS,
+      ),
+    ).toEqual(["windows"]);
   });
 
-  it("compares only the spend of a replaced plan", () => {
-    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan 1 · 7d $1.42"), { planAliased: true }, NOW_MS)).toEqual([]);
-    expect(replayDifferences(ok([], null as unknown as string), ok([], "1"), { planAliased: true }, NOW_MS)).toEqual([]);
-    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: 1 }] })).toBe(true);
-    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: "account-1" }] })).toBe(true);
-    expect(planWasAliased({ accountQuotas: [{ provider: "codex", plan: "prolite" }] })).toBe(false);
+  it("compares only the spend of an aliased plan", () => {
+    expect(replayDifferences(ok([], "7d $1.42"), ok([], "Plan-x1 · 7d $1.42"), none, NOW_MS)).toEqual([]);
+    expect(replayDifferences(ok([], null as unknown as string), ok([], "9001"), none, NOW_MS)).toEqual([]);
+    // A plan shown whole: `·` and `$` are outside the shown character set.
+    expect(replayDifferences(ok([], "Acme Gold · 7d $99"), ok([], "Acme Gold · 7d $99"), none, NOW_MS)).toEqual([]);
   });
 
   it("treats a reset that elapsed by the comparison time as elapsed on both sides", () => {
     const soon = new Date(NOW_MS + 300).toISOString();
-    expect(
-      replayDifferences(ok([w("Key 1d", { resetsAt: soon })]), ok([w("Key 1d")]), {}, NOW_MS + 350),
-    ).toEqual([]);
+    expect(replayDifferences(ok([w("Key 1d", { resetsAt: soon })]), ok([w("Key 1d")]), none, NOW_MS + 350)).toEqual([]);
   });
 });
 
@@ -321,10 +348,55 @@ describe("recording and replay through the plugin in the fake host", () => {
     for (const providerId of ["codex", "claude-code", "acp-antigravity"]) {
       expect(original[providerId].usage.status).toBe("ok");
       expect(
-        replayDifferences(original[providerId], replayed[providerId], {}, Date.now()),
+        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.reverse(), Date.now()),
         providerId,
       ).toEqual([]);
     }
+  });
+
+  async function replaysSame(routes: Record<string, unknown>, keys: Record<string, string>, providerId: string) {
+    const { proxy, original, server } = await record(routes, keys);
+    expect(proxy.recordErrors).toEqual([]);
+    const names = Object.fromEntries(Object.keys(keys).map((provider) => [provider, provider]));
+    const replayed = await replayRecordings(proxy.recordings, names, server);
+    expect(original[providerId].usage.status).toBe("ok");
+    expect(
+      replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.reverse(), Date.now()),
+    ).toEqual([]);
+    return { original, replayed };
+  }
+
+  it("replays accounts with explicit and implicit slots, and two named pools, the same", async () => {
+    const quota = loadFixture("claude-quota.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    const account = quota.pools[0].accounts[0];
+    const copy = (extra: Record<string, unknown>) => ({ ...JSON.parse(JSON.stringify(account)), ...extra });
+    quota.pools[0].accounts = [copy({}), copy({ slot: 7, connectionId: "conn-b" }), copy({ slot: 8, connectionId: "conn-c" })];
+    quota.pools.push({
+      ...JSON.parse(JSON.stringify(quota.pools[0])),
+      id: "pool-other",
+      name: "west",
+      accounts: [copy({ slot: 7, connectionId: "conn-d" }), copy({ slot: 13, connectionId: "conn-e" })],
+    });
+    quota.pools[0].name = "east-5h";
+    const routes = {
+      [KEYS.claude]: { status: { fixture: "claude-status.json" }, quota: { claude: { body: quota } } },
+    };
+    const { original } = await replaysSame(routes, { claude: KEYS.claude }, "claude-code");
+    // The scenario really shows per-account windows with pool names and slots.
+    expect(JSON.stringify(original["claude-code"].usage.windows)).toMatch(/west#13/u);
+  });
+
+  it("replays budgets of different token metrics the same", async () => {
+    const status = loadFixture("codex-status.json", NOW_MS + 3600_000 * 24 * 365 * 10);
+    status.limits = [
+      { id: "budget-in", metric: "tokens", tokenMetric: "input", window: "weekly", limit: 100, used: 30 },
+      { id: "budget-out", metric: "tokens", tokenMetric: "output", window: "weekly", limit: 100, used: 70 },
+      { id: "req", metric: "requests", window: "daily", limit: 10, used: 1, scope: { type: "key", value: "dev-5h" } },
+    ];
+    const routes = {
+      [KEYS.codex]: { status: { body: status }, quota: { codex: { http: 404 } } },
+    };
+    await replaysSame(routes, { codex: KEYS.codex }, "codex");
   });
 
   it("records a key shared by two providers once", async () => {
@@ -340,7 +412,7 @@ describe("recording and replay through the plugin in the fake host", () => {
     const replayed = await replayRecordings(proxy.recordings, { codex: "codex", claude: "codex" }, server);
     for (const providerId of ["codex", "claude-code"]) {
       expect(
-        replayDifferences(original[providerId], replayed[providerId], {}, Date.now()),
+        replayDifferences(original[providerId], replayed[providerId], proxy.recordingAliases.reverse(), Date.now()),
       ).toEqual([]);
     }
   });

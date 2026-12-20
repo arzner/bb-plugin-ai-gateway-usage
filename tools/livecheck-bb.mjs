@@ -83,7 +83,6 @@ import {
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
-import { planWasAliased } from "./recording-sanitizer.mjs";
 import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
@@ -689,17 +688,32 @@ async function checkRecordings(keys, proxy, results, lines) {
   // One comparison time after the replay, for both readings.
   const nowMs = Date.now();
   for (const { resource, result } of results) {
-    const provider = Object.keys(PROVIDER_IDS).find((name) => PROVIDER_IDS[name] === resource.providerId);
-    const status = JSON.parse(proxy.recordings.get(`${byProvider[provider]}-status.json`).content);
-    const diffs = replayDifferences(result, replayed[resource.providerId], { planAliased: planWasAliased(status) }, nowMs);
+    const diffs = replayDifferences(result, replayed[resource.providerId], proxy.recordingAliases.reverse(), nowMs);
     assert.deepEqual(diffs, [], `${resource.providerId}: the recording must replay the same reading`);
     lines.push(`${resource.providerId}: recording replays the same reading`);
   }
   // Anything that reached the proxy during the replay fails the run too.
   await proxy.settled();
   if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
-  publishRecordings(proxy.recordings);
-  lines.push(`${proxy.recordings.size} sanitized recording(s) in ${recordDir}`);
+  // Written only at the very end of a run that passed (publishIfPassed).
+  recordingsToPublish = proxy.recordings;
+}
+
+let recordingsToPublish;
+
+/**
+ * --record, once everything else passed and bb is stopped: close the proxy,
+ * check once more that nothing was refused, then publish. A failure here
+ * fails the run.
+ */
+async function publishIfPassed(proxy) {
+  if (!recordingsToPublish) return;
+  await proxy.close();
+  await proxy.settled();
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
+  publishRecordings(recordingsToPublish);
+  log(`${recordingsToPublish.size} sanitized recording(s) in ${recordDir}`);
+  log("OK");
 }
 
 /**
@@ -722,7 +736,7 @@ function publishRecordings(recordings) {
   }
 }
 
-/** Recording name of each unique key: its first provider in the keys file. */
+/** Recording name of each unique key: the first of codex, claude, antigravity (in that fixed order) that uses it. */
 function recordingNames(keys) {
   const names = new Map();
   for (const provider of Object.keys(PROVIDER_IDS)) {
@@ -850,7 +864,8 @@ try {
   if (realMode) await checkRealGateway(keys, gateway);
   else await checkTestGateway(gateway);
   if (bb.exited !== null) throw new Error(`the bb launcher exited unexpectedly (${bb.exited})`);
-  log("OK");
+  // With --record, OK follows the recordings (publishIfPassed).
+  if (!recordDir) log("OK");
 } catch (error) {
   failed = true;
   const message = error instanceof Error ? error.message : String(error);
@@ -872,6 +887,15 @@ try {
   } else {
     if (values.keep && bb && !exiting) log("--keep: the run failed, so bb is stopped and no marker is written");
     if (!(await shutdown())) failed = true;
+  }
+  if (!failed && gateway) {
+    try {
+      await publishIfPassed(gateway);
+    } catch (error) {
+      failed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("[livecheck:bb] FAILED:", redactKeys(message, keysInUse));
+    }
   }
   await gateway?.close();
 }
