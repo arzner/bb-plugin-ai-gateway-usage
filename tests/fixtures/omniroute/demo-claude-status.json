@@ -1,0 +1,44 @@
+{
+  "apiKey": {
+    "id": "key-demo-claude",
+    "name": "claude-demo"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 12.8,
+      "costUsd": 12.8
+    }
+  },
+  "limits": [
+    {
+      "source": "budget",
+      "metric": "usd",
+      "window": "weekly",
+      "limit": 40,
+      "used": 12.8,
+      "utilization": 0.32,
+      "exceeded": false,
+      "resetAt": "${FUTURE_7D}"
+    }
+  ],
+  "accountQuotas": [
+    {
+      "provider": "claude",
+      "connectionId": "conn-demo-claude",
+      "label": "demo***@example.com",
+      "plan": "default_claude_max_5x",
+      "quotas": {
+        "session (5h)": {
+          "usedPercentage": 46,
+          "remainingPercentage": 54,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "weekly (7d)": {
+          "usedPercentage": 63,
+          "remainingPercentage": 37,
+          "resetAt": "${FUTURE_7D}"
+        }
+      }
+    }
+  ]
+}

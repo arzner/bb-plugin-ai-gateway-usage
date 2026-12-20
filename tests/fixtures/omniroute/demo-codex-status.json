@@ -1,0 +1,54 @@
+{
+  "apiKey": {
+    "id": "key-demo-codex",
+    "name": "codex-demo"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 18.4,
+      "costUsd": 18.4
+    }
+  },
+  "limits": [
+    {
+      "source": "budget",
+      "metric": "usd",
+      "window": "daily",
+      "limit": 10,
+      "used": 3.18,
+      "utilization": 0.318,
+      "exceeded": false,
+      "resetAt": "${FUTURE_5H}"
+    },
+    {
+      "source": "budget",
+      "metric": "usd",
+      "window": "weekly",
+      "limit": 50,
+      "used": 18.4,
+      "utilization": 0.368,
+      "exceeded": false,
+      "resetAt": "${FUTURE_7D}"
+    }
+  ],
+  "accountQuotas": [
+    {
+      "provider": "codex",
+      "connectionId": "conn-demo-codex",
+      "label": "demo***@example.com",
+      "plan": "pro",
+      "quotas": {
+        "session": {
+          "usedPercentage": 38,
+          "remainingPercentage": 62,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "weekly": {
+          "usedPercentage": 22,
+          "remainingPercentage": 78,
+          "resetAt": "${FUTURE_7D}"
+        }
+      }
+    }
+  ]
+}

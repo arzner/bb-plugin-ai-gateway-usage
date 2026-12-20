@@ -1,0 +1,43 @@
+{
+  "apiKey": {
+    "id": "key-demo-agy",
+    "name": "agy-demo"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 6.75,
+      "costUsd": 6.75
+    }
+  },
+  "limits": [],
+  "accountQuotas": [
+    {
+      "provider": "agy",
+      "connectionId": "conn-demo-agy",
+      "label": "demo***@example.com",
+      "plan": "Ultra",
+      "quotas": {
+        "gemini_session": {
+          "usedPercentage": 21,
+          "remainingPercentage": 79,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "gemini_weekly": {
+          "usedPercentage": 35,
+          "remainingPercentage": 65,
+          "resetAt": "${FUTURE_7D}"
+        },
+        "claude_gpt_session": {
+          "usedPercentage": 58,
+          "remainingPercentage": 42,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "claude_gpt_weekly": {
+          "usedPercentage": 44,
+          "remainingPercentage": 56,
+          "resetAt": "${FUTURE_7D}"
+        }
+      }
+    }
+  ]
+}

@@ -19,6 +19,7 @@
  */
 import { readFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -64,23 +65,45 @@ export function isSelfServicePath(path) {
 /** Largest upstream body the proxy reads, the same limit as the adapter's. */
 export const MAX_PROXY_BODY_BYTES = 1024 * 1024;
 
-/** Read a response body, cancelling the stream once it exceeds `limit` bytes. */
-async function readLimited(response, limit) {
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel().catch(() => {});
-      throw new Error("upstream response too large");
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+/**
+ * `GET <origin><path>` on a direct connection of its own (an explicit
+ * http(s).Agent, never global fetch(), which Node routes through HTTP_PROXY
+ * with NODE_USE_ENV_PROXY or --use-env-proxy). Never follows a redirect.
+ * Resolves to { status, contentType, body }, the body cut off (rejected) past
+ * `limit` bytes.
+ */
+export function directUpstreamGet(origin, path, headers, { limit = MAX_PROXY_BODY_BYTES, timeoutMs = 20_000 } = {}) {
+  const url = new URL(path, origin);
+  const transport = url.protocol === "https:" ? https : http;
+  const agent = new transport.Agent({ keepAlive: false });
+  return new Promise((resolve, reject) => {
+    // An overall deadline (signal) as well as the socket-inactivity timeout:
+    // an upstream that trickles bytes must not hold the request open.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const req = transport.request(url, { method: "GET", headers, agent, timeout: timeoutMs, signal }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > limit) {
+          req.destroy(new Error("upstream response too large"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () =>
+        resolve({
+          status: res.statusCode ?? 502,
+          contentType: res.headers["content-type"] ?? null,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+      res.on("error", reject);
+    });
+    req.on("timeout", () => req.destroy(new Error("upstream timed out")));
+    req.on("error", reject);
+    req.end();
+  }).finally(() => agent.destroy());
 }
 
 // ---------------------------------------------------------------------------
@@ -128,24 +151,20 @@ export function startMockOmniRoute({ routes = {}, upstream, secrets = [], port =
         return;
       }
       let upstreamRes;
-      let body;
       try {
-        upstreamRes = await fetch(`${upstreamOrigin}${url}`, {
-          headers: { authorization: `Bearer ${key}`, accept: "application/json" },
-          // Never follow a redirect with the key: report it to the plugin as is.
-          redirect: "manual",
-          signal: AbortSignal.timeout(20_000),
+        // Direct, and never following a redirect with the key: a redirect is
+        // reported to the plugin as is.
+        upstreamRes = await directUpstreamGet(upstreamOrigin, url, {
+          authorization: `Bearer ${key}`,
+          accept: "application/json",
         });
-        body = await readLimited(upstreamRes, MAX_PROXY_BODY_BYTES);
       } catch {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "upstream unavailable" }));
         return;
       }
-      res.writeHead(upstreamRes.status, {
-        "content-type": upstreamRes.headers.get("content-type") ?? "application/json",
-      });
-      res.end(body);
+      res.writeHead(upstreamRes.status, { "content-type": upstreamRes.contentType ?? "application/json" });
+      res.end(upstreamRes.body);
       if (url === "/v1/me/status" && upstreamRes.status === 200) served.add(key);
       return;
     }

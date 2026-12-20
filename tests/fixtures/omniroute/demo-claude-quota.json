@@ -1,0 +1,55 @@
+{
+  "provider": "claude",
+  "pools": [
+    {
+      "id": "pool-demo-team",
+      "weight": 25,
+      "cap": {
+        "unit": "percent",
+        "value": 25
+      },
+      "accounts": [
+        {
+          "connectionId": "conn-demo-claude",
+          "modelWindows": {
+            "windows": [
+              {
+                "label": "weekly sonnet (7d)",
+                "usedPercent": 34,
+                "resetAt": "${FUTURE_7D}"
+              }
+            ]
+          },
+          "dimensions": [
+            {
+              "window": "5h",
+              "unit": "percent",
+              "account": {
+                "resetAt": "${FUTURE_5H}"
+              },
+              "yourShare": {
+                "status": "active",
+                "fairShare": 25,
+                "consumed": 9,
+                "remaining": 16
+              }
+            },
+            {
+              "window": "7d",
+              "unit": "percent",
+              "account": {
+                "resetAt": "${FUTURE_7D}"
+              },
+              "yourShare": {
+                "status": "active",
+                "fairShare": 25,
+                "consumed": 17,
+                "remaining": 8
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

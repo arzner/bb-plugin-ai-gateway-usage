@@ -1,0 +1,244 @@
+/**
+ * The marker of a throwaway bb that `npm run livecheck:bb -- --keep` left
+ * running. tools/repo-images.mjs writes to a bb only after this marker and
+ * the bb itself agree: the marker names the bb's port, work and data
+ * directories and a random nonce, and the bb must hold a project named after
+ * that nonce whose checkout is the marker's demo directory.
+ */
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { Agent, request } from "node:http";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
+
+import { z } from "zod";
+
+/** File name of the marker inside livecheck-report/. */
+export const KEPT_MARKER = "kept-bb.json";
+
+const NONCE = /^[0-9a-f]{16}$/u;
+
+/** A fresh random nonce for a kept bb. */
+export function keptNonce() {
+  return randomBytes(8).toString("hex");
+}
+
+/** The demo project's name in a kept bb: the nonce is how repo-images recognises it. */
+export function keptProjectName(nonce) {
+  return `livecheck-demo-${nonce}`;
+}
+
+const markerSchema = z
+  .object({
+    version: z.literal(1),
+    base: z.string(),
+    port: z.number().int().min(1024).max(65534),
+    work: z.string(),
+    dataDir: z.string(),
+    home: z.string(),
+    app: z.string(),
+    nonce: z.string().regex(NONCE),
+    project: z.object({ name: z.string(), path: z.string() }).strict(),
+  })
+  .strict();
+
+const inside = (parent, child) => {
+  const path = relative(parent, child);
+  return path !== "" && !path.startsWith("..") && !isAbsolute(path);
+};
+
+/**
+ * Checks the marker's own consistency: a loopback base on its port, data,
+ * home and demo directories inside the work directory, the nonce's project
+ * name.
+ */
+export function parseKeptMarker(value) {
+  const marker = markerSchema.parse(value);
+  if (marker.base !== `http://127.0.0.1:${marker.port}`) {
+    throw new Error(`the marker's base ${marker.base} is not http://127.0.0.1:${marker.port}`);
+  }
+  for (const [name, path] of [["work", marker.work], ["dataDir", marker.dataDir], ["home", marker.home], ["project.path", marker.project.path]]) {
+    if (!isAbsolute(path)) throw new Error(`the marker's ${name} is not an absolute path`);
+  }
+  if (marker.dataDir !== join(marker.work, "data")) throw new Error("the marker's dataDir is not <work>/data");
+  if (marker.home !== join(marker.work, "home")) throw new Error("the marker's home is not <work>/home");
+  if (!inside(marker.work, marker.project.path)) throw new Error("the marker's demo project is not inside its work directory");
+  if (marker.project.name !== keptProjectName(marker.nonce)) throw new Error("the marker's project name does not carry its nonce");
+  return marker;
+}
+
+/**
+ * Writes the marker atomically and owner-only: a new file (mode 0600, `wx`,
+ * so never through an existing file or symlink) next to it, then a rename
+ * over `path`, which replaces a symlink there instead of following it.
+ * `beforeRename` has the last word: when it returns a reason, `path` stays
+ * untouched and that reason is returned. Returns null once written.
+ */
+export function writeKeptMarker(path, marker, beforeRename = () => null) {
+  const text = JSON.stringify(parseKeptMarker(marker), null, 2) + "\n";
+  const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+  try {
+    const objection = beforeRename();
+    if (objection !== null) {
+      rmSync(temporary, { force: true });
+      return objection;
+    }
+    renameSync(temporary, path);
+    return null;
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Reads a marker: a regular file (not a symlink) owned by this user with
+ * mode 0600, checked with lstat and again on the open descriptor.
+ */
+export function readKeptMarker(path) {
+  const owner = process.getuid?.();
+  const check = (stat, what) => {
+    if (!stat.isFile()) throw new Error(`${path} is not a regular file (${what})`);
+    if (owner !== undefined && stat.uid !== owner) throw new Error(`${path} is not owned by you`);
+    if ((stat.mode & 0o777) !== 0o600) {
+      throw new Error(`${path} has mode ${(stat.mode & 0o777).toString(8).padStart(4, "0")}; the live check writes it with 0600`);
+    }
+  };
+  check(lstatSync(path), "lstat");
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    check(fstatSync(fd), "fstat");
+    return parseKeptMarker(JSON.parse(readFileSync(fd, "utf8")));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A directory that exists, is not a symlink and is owned by this user. */
+export function ownDirectory(path) {
+  try {
+    const stat = lstatSync(path);
+    const owner = process.getuid?.();
+    return stat.isDirectory() && (owner === undefined || stat.uid === owner);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What the data directory says about the server that uses it:
+ * `bb-app-runtime.json` must name `base` with a running pid, and `host-id`
+ * is the id the server gives its own machine. Read only (no symlinks).
+ */
+export function dataDirIdentity(dataDir, base) {
+  const read = (name) => {
+    const path = join(dataDir, name);
+    if (!lstatSync(path).isFile()) throw new Error(`${path} is not a regular file`);
+    return readFileSync(path, "utf8");
+  };
+  const runtime = z
+    .object({ serverUrl: z.string(), pid: z.number().int().positive() })
+    .parse(JSON.parse(read("bb-app-runtime.json")));
+  if (runtime.serverUrl.replace(/\/+$/u, "") !== base) {
+    throw new Error(`the data directory belongs to a bb on ${runtime.serverUrl}, not ${base}`);
+  }
+  try {
+    process.kill(runtime.pid, 0);
+  } catch {
+    throw new Error(`the bb of the data directory (pid ${runtime.pid}) is not running`);
+  }
+  const hostId = read("host-id").trim();
+  if (!/^host_[0-9a-z]+$/u.test(hostId)) throw new Error("the data directory's host-id is not a bb host id");
+  return { hostId, pid: runtime.pid };
+}
+
+/** True when `origin` answers `GET /` at all (any status), over a direct connection. */
+export function answers(origin, timeoutMs = 5000) {
+  const url = new URL(origin);
+  const agent = new Agent({ keepAlive: false });
+  return new Promise((resolve) => {
+    const req = request({ host: url.hostname, port: url.port, path: "/", method: "GET", agent, timeout: timeoutMs }, (answer) => {
+      answer.resume();
+      resolve(true);
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve(false));
+    req.end();
+  }).finally(() => agent.destroy());
+}
+
+/**
+ * Why the launcher or the data directory's runtime pid is gone, or null
+ * while both run. `bb` is `{ base, dataDir, launcherExited }`, where
+ * `launcherExited` is a live value (null while the launcher runs).
+ */
+export function processesAlive(bb) {
+  if (bb.launcherExited !== null) return `the bb launcher exited (${bb.launcherExited})`;
+  try {
+    dataDirIdentity(bb.dataDir, bb.base);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/**
+ * Why a bb that --keep would leave running is not serving any more, or null
+ * when it is: its launcher is still running, its data directory's
+ * `bb-app-runtime.json` names its base with a live pid, and it answers.
+ */
+export async function stillServing(bb, timeoutMs = 5000) {
+  const before = processesAlive(bb);
+  if (before !== null) return before;
+  if (!(await answers(bb.base, timeoutMs))) return `${bb.base} does not answer`;
+  // The server can outlive its launcher: the processes again, after the answer.
+  return processesAlive(bb);
+}
+
+/**
+ * Publishes the marker of a kept bb only if it is still serving right now:
+ * `stillServing()` again (an earlier verdict may be stale), and its
+ * processes once more immediately before the atomic replacement. Returns
+ * why it did not, with `path` untouched, or null once written.
+ */
+export async function publishKeptMarker(path, marker, bb, check = stillServing) {
+  const reason = await check(bb);
+  if (reason !== null) return reason;
+  return writeKeptMarker(path, marker, () => processesAlive(bb));
+}
+
+/**
+ * The end of a --keep run: publish the marker, or, when that fails, stop bb
+ * like any other run (`bb.stop()`, which also removes its run directory).
+ * Returns { kept, problems }.
+ */
+export async function keepOrStop(bb, path, marker) {
+  let reason;
+  try {
+    reason = await publishKeptMarker(path, marker, bb);
+  } catch (error) {
+    reason = `could not write it: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (reason === null) return { kept: true, problems: [] };
+  const problems = [`--keep: no marker for bb (${reason}); an earlier one is left as it was, and bb is stopped`];
+  if (!(await bb.stop())) problems.push("the throwaway bb did not stop");
+  return { kept: false, problems };
+}
+
+/** True when the machines a bb returned (`bb machine list --json`) include `hostId`. */
+export function holdsHost(machines, hostId) {
+  return Array.isArray(machines) && machines.some((machine) => machine?.id === hostId);
+}
+
+/**
+ * True when the projects a bb returned (`bb project list --json`) hold the
+ * marker's demo project: its nonce name with the marker's demo directory as
+ * a source path.
+ */
+export function holdsKeptProject(projects, marker) {
+  if (!Array.isArray(projects)) return false;
+  return projects.some((project) => {
+    if (project?.name !== marker.project.name || !Array.isArray(project.sources)) return false;
+    return project.sources.some((source) => source?.path === marker.project.path);
+  });
+}
