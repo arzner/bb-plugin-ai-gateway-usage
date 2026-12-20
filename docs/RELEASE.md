@@ -24,7 +24,7 @@ the latest release only.
    ```
 
    Before a release, also run `livecheck:bb` against a real gateway with
-   dedicated test keys (see the README). Put only a sanitized summary into
+   dedicated test keys (see [docs/LIVECHECK.md](LIVECHECK.md)). Put only a sanitized summary into
    the pull request: no URLs, host names or keys. A release that changes no
    runtime code (`src/`, `server.ts`, `package.json` dependencies) may waive
    the real-gateway check; say so in the PR.

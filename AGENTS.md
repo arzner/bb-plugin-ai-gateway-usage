@@ -68,9 +68,11 @@ on `39886`/`39887`) with its own data directory and a fake `HOME`, so it never
 reads this machine's real gateway keys. It needs real loopback listeners: run
 it outside the command sandbox if it cannot bind. The real-gateway mode
 (`--gateway <url> --keys-file <0600 file>`) is for local runs with dedicated
-test keys only, never CI; see `README.md`.
+test keys only, never CI; see `docs/LIVECHECK.md`.
 
-CI (`.github/workflows/ci.yml`) is the gate on every pull request.
+CI (`.github/workflows/ci.yml`, jobs `check` and `livecheck`) is the gate on
+every pull request; bundled third-party code must be listed in
+`THIRD_PARTY_NOTICES.md` (`node scripts/bundle-inventory.mjs --check`).
 
 ## Never touch the bb you work in
 

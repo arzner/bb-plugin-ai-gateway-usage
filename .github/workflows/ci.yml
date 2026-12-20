@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
 
+# Read-only unless a job asks for more (the comment and release jobs).
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -20,22 +24,91 @@ jobs:
         run: npm audit --omit=dev --audit-level=low
       - run: npm test
       - run: npm run typecheck
-      - name: Install BB CLI and verify build, SDK types, marketplace readiness, and livecheck
+      - name: Install the bb CLI the plugin targets
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - run: npm run build
+      - name: Every bundled package is in THIRD_PARTY_NOTICES.md
+        run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
+      - run: bb plugin types --check
+      - run: bb plugin publish --check
+      - name: Live check in the SDK's fake host (test gateway)
+        run: npm run livecheck
+
+  # Installs the plugin from this checkout into a throwaway bb of the version
+  # it targets and reads every resource through bb's provider-usage.v1 RPC
+  # against the loopback test gateway (docs/LIVECHECK.md). Read-only: it runs
+  # the pull request's code, so it only uploads the report.
+  livecheck:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Live check on a throwaway bb (test gateway)
+        run: npm run livecheck:bb -- --out livecheck-report
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: livecheck
+          path: livecheck-report/report.md
+          if-no-files-found: ignore
+
+  # Keeps one pull-request comment with the live check report up to date. It
+  # never checks out or runs the pull request's code: it only reads the
+  # report artifact as text. Same-repository pull requests only.
+  livecheck-comment:
+    needs: livecheck
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: livecheck
+          path: livecheck-report
+      - name: Pull request comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RESULT: ${{ needs.livecheck.result }}
         run: |
-          npm install -g bb-app@0.52.0 --no-audit --no-fund
-          npm run build
-          bb plugin types --check
-          bb plugin publish --check
-          npm run livecheck
-      - name: Live check on a throwaway bb with the test gateway
-        run: npm run livecheck:bb
+          {
+            echo "<!-- bb-plugin-ai-gateway-usage:livecheck -->"
+            if [ -f livecheck-report/report.md ]; then
+              cat livecheck-report/report.md
+            else
+              printf '## Live check on a throwaway bb\n\n**Failed** (job %s): the live check did not write a report; see the run.\n' "$RESULT"
+            fi
+            printf '\n<sub>Commit %s, [CI run](%s)</sub>\n' "$HEAD_SHA" "$RUN_URL"
+          } > livecheck-comment.md
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- bb-plugin-ai-gateway-usage:livecheck -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -F body=@livecheck-comment.md >/dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file livecheck-comment.md
+          fi
 
   # Tags every new package.json version that reaches main and publishes a
   # GitHub release; the bb marketplace lists the plugin from these vX.Y.Z tags.
-  # Runs only after the checks of the same commit passed, and can be re-run:
-  # it creates whatever of tag and release is missing.
+  # Runs only after the checks and the live check of the same commit passed,
+  # and can be re-run: it creates whatever of tag and release is missing.
   release:
-    needs: check
+    needs: [check, livecheck]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
