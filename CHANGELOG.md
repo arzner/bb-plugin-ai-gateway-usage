@@ -2,11 +2,12 @@
 
 Each release notes the BB version it was verified against.
 
-## Unreleased
+## 0.1.2 (bb 0.52.0)
 
 - Never show a configured key (of any target) through gateway-provided text: a plan that carries a key (verbatim or reformatted, also after its `default_`/provider prefix, or an 8+ character run of it in the shown name) or looks like a token is dropped and the badge falls back to the 7d spend; any other gateway value that carries one, or a displayed text that does after formatting (also in cached readings, against the keys configured now), withholds the reading with an error (#10).
 - Discover the Claude Code gateway URL from `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) `env.ANTHROPIC_BASE_URL`, used only when the settings show Claude Code sends the discovered key (`apiKeyHelper` reading `~/.config/bb/omniroute-claude.key`, or an equal inline key). Hosts that configure Claude Code there no longer need `omnirouteBaseUrl` (#12).
 - `npm run livecheck:bb -- --gateway … --keys-file … --record <dir>` writes sanitized recordings of the real gateway's responses as a starting point for fixtures: identifiers become aliases, meaning-bearing fields keep only public values (anything else refuses the recording), and the recordings are written only after the built plugin replays the same readings from them (#11).
+- Release evidence: this release changes runtime code; the real-gateway check is waived by the maintainer's decision, as no dedicated test keys exist. It was verified with unit tests (234), `npm run livecheck`, `npm run livecheck:bb` against the test gateway, `bb plugin publish --check`, and an end-to-end `livecheck:bb --record` run against a local test gateway.
 
 ## 0.1.1 (bb 0.52.0)
 
