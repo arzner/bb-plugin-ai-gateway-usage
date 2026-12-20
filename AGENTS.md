@@ -72,7 +72,8 @@ test keys only, never CI; see `docs/LIVECHECK.md`.
 
 CI (`.github/workflows/ci.yml`, jobs `check` and `livecheck`) is the gate on
 every pull request; bundled third-party code must be listed in
-`THIRD_PARTY_NOTICES.md` (`node scripts/bundle-inventory.mjs --check`).
+`THIRD_PARTY_NOTICES.md` (`npm run build`, then
+`node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md`).
 
 ## Never touch the bb you work in
 

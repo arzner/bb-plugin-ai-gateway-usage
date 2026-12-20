@@ -68,6 +68,7 @@ import {
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
@@ -119,6 +120,47 @@ const { values } = parseArgs({
     out: { type: "string" },
   },
 });
+
+// --out: a failed report first, replaced only by the final one, so a run that
+// stops early (also on invalid options) never leaves an earlier report.
+if (values.out) writeReportFile("## Live check on a throwaway bb\n\n**Failed**: the run did not finish; see the CI log.\n");
+
+/**
+ * --out: report.md written atomically and owner-only: a new file (`wx`, 0600,
+ * never through an existing file or symlink) in the report directory, then a
+ * rename over report.md, which replaces a symlink there instead of following
+ * it. The report directory itself must be a real directory.
+ */
+function writeReportFile(text) {
+  const dir = resolve(values.out);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory()) throw new Error("--out must name a directory");
+  const temporary = join(dir, `.report.md.${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temporary, join(dir, "report.md"));
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * --out: the final report: passed or failed and the summary lines, keys
+ * redacted. A failure is never described by its message (it may name local
+ * paths); the CI log has the details.
+ */
+function writeReport(failedRun) {
+  const text = [
+    "## Live check on a throwaway bb",
+    "",
+    failedRun ? "**Failed**: see the CI log for the reason." : "**Passed**",
+    "",
+    ...reportLines.map((line) => `- ${line}`),
+    "",
+  ].join("\n");
+  writeReportFile(redactKeys(text, keysInUse));
+}
 
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 1024 || port > 65534) {
@@ -834,23 +876,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 
 let failed = false;
-/** The first failure's message, for --out. */
-let failure;
 
-/** --out: report.md of the run (passed, or the failure), keys redacted. */
-function writeReport(failedWith) {
-  const dir = resolve(values.out);
-  mkdirSync(dir, { recursive: true });
-  const text = [
-    "## Live check on a throwaway bb",
-    "",
-    failedWith === null ? "**Passed**" : `**Failed**: ${failedWith}`,
-    "",
-    ...reportLines.map((line) => `- ${line}`),
-    "",
-  ].join("\n");
-  writeFileSync(join(dir, "report.md"), redactKeys(text, keysInUse), { mode: 0o600 });
-}
 let gateway = null;
 try {
   for (const file of ["server.js", "server.meta.json"]) {
@@ -894,7 +920,6 @@ try {
 } catch (error) {
   failed = true;
   const message = error instanceof Error ? error.message : String(error);
-  failure = message;
   console.error("[livecheck:bb] FAILED:", redactKeys(message, keysInUse));
   if (bb && existsSync(bb.logPath)) {
     console.error(redactKeys(readFileSync(bb.logPath, "utf8").split("\n").slice(-10).join("\n"), keysInUse));
@@ -924,6 +949,6 @@ try {
     }
   }
   await gateway?.close();
-  if (values.out) writeReport(failed ? (failure ?? "the run failed; see the CI log") : null);
+  if (values.out) writeReport(failed);
 }
 if (!exiting) process.exit(failed ? 1 : 0);
