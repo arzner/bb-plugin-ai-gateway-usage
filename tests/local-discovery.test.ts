@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   discoverLocalOmniRoute,
@@ -2093,5 +2094,69 @@ describe("final review round 5: explicitly selected unbound Codex provider", () 
       { homeDir },
     );
     expect(resolved.targets.some((t) => t.id === "omniroute:codex")).toBe(false);
+  });
+});
+
+describe("actionable permission warnings", () => {
+  it("names the directory and the chmod fix for a group-writable ~/.codex", () => {
+    const homeDir = makeTempDir("fake-home-umask-");
+    fs.chmodSync(homeDir, 0o700);
+    const codexDir = path.join(homeDir, ".codex");
+    fs.mkdirSync(codexDir);
+    fs.chmodSync(codexDir, 0o775);
+    fs.writeFileSync(path.join(codexDir, "config.toml"), 'model_provider = "omniroute"\n', {
+      mode: 0o600,
+    });
+
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    const warning = discovered.warnings.find((w) => w.includes("0775"));
+    expect(warning).toContain(codexDir);
+    expect(warning).toContain(`chmod go-w '${codexDir}'`);
+  });
+
+  it("suggests chmod 600 for a key file with a permissive mode", () => {
+    const dir = makeTempDir();
+    fs.chmodSync(dir, 0o700);
+    const file = path.join(dir, "key");
+    fs.writeFileSync(file, "sk-x\n");
+    fs.chmodSync(file, 0o644);
+    const read = readRestrictedLocalFile(file);
+    expect(read.ok).toBe(false);
+    if (!read.ok) {
+      expect(read.message).toContain(`chmod 600 '${file}'`);
+    }
+  });
+});
+
+describe("chmod suggestions survive any path", () => {
+  it("quotes paths with spaces and apostrophes as one shell argument", () => {
+    for (const name of ["Pat Smith", "O'Brien", "a'b'c $(x) `y`"]) {
+      const dir = makeTempDir();
+      fs.chmodSync(dir, 0o700);
+      const sub = path.join(dir, name);
+      fs.mkdirSync(sub, { mode: 0o700 });
+      const file = path.join(sub, "key");
+      fs.writeFileSync(file, "sk-x\n");
+      fs.chmodSync(file, 0o644);
+      const read = readRestrictedLocalFile(file);
+      expect(read.ok).toBe(false);
+      if (read.ok) continue;
+      const command = read.message.slice(read.message.indexOf("chmod 600 ") + "chmod 600 ".length);
+      // The shell must see exactly one argument equal to the original path.
+      const echoed = execFileSync("sh", ["-c", `set -- ${command}; printf '%s\\n' "$#" "$1"`, "sh"], {
+        encoding: "utf8",
+      });
+      expect(echoed.split("\n").slice(0, 2)).toEqual(["1", file]);
+    }
+  });
+
+  it("suggests a private directory for a key directly inside a sticky world-writable directory", () => {
+    const dir = makeTempDir();
+    fs.chmodSync(dir, 0o1777);
+    const file = path.join(dir, "key");
+    fs.writeFileSync(file, "sk-x\n", { mode: 0o600 });
+    const read = readRestrictedLocalFile(file);
+    expect(read.ok).toBe(false);
+    if (!read.ok) expect(read.message).toContain("private directory");
   });
 });
