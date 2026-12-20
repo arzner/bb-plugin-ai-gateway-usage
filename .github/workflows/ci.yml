@@ -16,6 +16,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=low
       - run: npm test
       - run: npm run typecheck
       - name: Install BB CLI and verify build, SDK types, marketplace readiness, and livecheck
