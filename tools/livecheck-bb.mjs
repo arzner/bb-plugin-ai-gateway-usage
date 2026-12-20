@@ -28,6 +28,10 @@
  *   --keys-file <path>   0600 dotenv file with dedicated test keys:
  *                        OMNIROUTE_API_KEY (Codex), OMNIROUTE_CLAUDE_KEY
  *                        (Claude Code), GEMINI_API_KEY (Antigravity); any subset
+ *   --record <dir>       also write sanitized copies of the gateway's
+ *                        responses to <dir> (new or empty; files 0600), as a
+ *                        starting point for fixtures, and check that the
+ *                        built plugin shows the same windows from them
  *
  * Test gateway mode checks Codex and Antigravity readings from secret
  * settings, Claude Code from the fake HOME's standard discovery files, error
@@ -54,6 +58,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -78,6 +83,7 @@ import {
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
 import { allowListed, bbServesApp, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
+import { replayDifferences, replayRecordings } from "./replay-recording.mjs";
 
 // Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
 // effect when Node starts and would route global fetch() through HTTP_PROXY) and
@@ -106,6 +112,7 @@ const { values } = parseArgs({
     keep: { type: "boolean", default: false },
     gateway: { type: "string" },
     "keys-file": { type: "string" },
+    record: { type: "string" },
   },
 });
 
@@ -125,6 +132,22 @@ if (values.keep && realMode) {
   // would later send the keys to whatever process takes over that port.
   throw new Error("--keep cannot be combined with --gateway");
 }
+if (values.record !== undefined && !realMode) {
+  throw new Error("--record needs --gateway and --keys-file");
+}
+const recordDir = values.record === undefined ? undefined : checkRecordDir(values.record);
+
+/** --record: a new directory, or an empty one, never inside the run's temporary files. */
+function checkRecordDir(dir) {
+  const full = resolve(dir);
+  if (existsSync(full)) {
+    const stat = lstatSync(full);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("--record must name a directory");
+    if (readdirSync(full).length > 0) throw new Error("--record must name a new or empty directory");
+  }
+  return full;
+}
+
 /** Every key this run may handle; redacted from everything the script prints. */
 let keysInUse = Object.values(KEYS);
 const log = (...args) =>
@@ -636,7 +659,91 @@ async function checkRealGateway(keys, proxy) {
   const served = [...proxy.served].map((key) => secrets.indexOf(key)).sort();
   const expectedKeys = [...new Set(secrets)].map((key) => secrets.indexOf(key)).sort();
   assert.deepEqual(served, expectedKeys, "every key in --keys-file must itself read /v1/me/status successfully");
+  if (recordDir) await checkRecordings(keys, proxy, results, lines);
   summary(lines);
+}
+
+/**
+ * --record: wait for every proxied request, stop recording, require the
+ * sanitized /v1/me/status of every unique key and no refusal, replay the
+ * recordings through the built plugin in the SDK's fake host, and only then
+ * write them to the --record directory (all or nothing).
+ */
+async function checkRecordings(keys, proxy, results, lines) {
+  await proxy.settled();
+  proxy.stopRecording();
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
+  const names = recordingNames(keys);
+  const statusFiles = [...proxy.recordings.keys()].filter((file) => file.endsWith("-status.json")).sort();
+  assert.deepEqual(
+    statusFiles,
+    [...new Set(names.values())].map((name) => `${name}-status.json`).sort(),
+    "every key must have its /v1/me/status recorded",
+  );
+  const byProvider = {};
+  for (const provider of Object.keys(PROVIDER_IDS)) {
+    if (keys[provider]) byProvider[provider] = names.get(keys[provider]);
+  }
+  const replayed = await replayRecordings(proxy.recordings, byProvider, await import("../dist/server.js"));
+  // One comparison time after the replay, for both readings.
+  const nowMs = Date.now();
+  for (const { resource, result } of results) {
+    const diffs = replayDifferences(result, replayed[resource.providerId], proxy.recordingAliases.reverse(), nowMs);
+    assert.deepEqual(diffs, [], `${resource.providerId}: the recording must replay the same reading`);
+    lines.push(`${resource.providerId}: recording replays the same reading`);
+  }
+  // Anything that reached the proxy during the replay fails the run too.
+  await proxy.settled();
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
+  // Written only at the very end of a run that passed (publishIfPassed).
+  recordingsToPublish = proxy.recordings;
+}
+
+let recordingsToPublish;
+
+/**
+ * --record, once everything else passed and bb is stopped: close the proxy,
+ * check once more that nothing was refused, then publish. A failure here
+ * fails the run.
+ */
+async function publishIfPassed(proxy) {
+  if (!recordingsToPublish) return;
+  await proxy.close();
+  await proxy.settled();
+  if (proxy.recordErrors.length > 0) throw new Error(`a recording was refused: ${proxy.recordErrors[0]}`);
+  publishRecordings(recordingsToPublish);
+  log(`${recordingsToPublish.size} sanitized recording(s) in ${recordDir}`);
+  log("OK");
+}
+
+/**
+ * Write the recordings to a private temporary directory next to --record and
+ * move that directory into place with one rename (which replaces an empty
+ * --record directory): either all recordings appear or none does.
+ */
+function publishRecordings(recordings) {
+  checkRecordDir(recordDir);
+  const parent = dirname(recordDir);
+  mkdirSync(parent, { recursive: true });
+  const staging = mkdtempSync(join(parent, ".record-"));
+  try {
+    for (const [file, { content }] of recordings) {
+      writeFileSync(join(staging, file), content, { mode: 0o600, flag: "wx" });
+    }
+    renameSync(staging, recordDir);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/** Recording name of each unique key: the first of codex, claude, antigravity (in that fixed order) that uses it. */
+function recordingNames(keys) {
+  const names = new Map();
+  for (const provider of Object.keys(PROVIDER_IDS)) {
+    const key = keys[provider];
+    if (key && !names.has(key)) names.set(key, provider);
+  }
+  return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +838,11 @@ try {
     // The plugin talks to a local proxy that forwards only OmniRoute's
     // self-service paths to the real gateway, never follows redirects, and
     // refuses any key that is not in the keys file.
-    gateway = await startMockOmniRoute({ upstream: gatewayUrl, secrets: keysInUse });
+    gateway = await startMockOmniRoute({
+      upstream: gatewayUrl,
+      secrets: keysInUse,
+      ...(recordDir ? { recordNames: recordingNames(keys) } : {}),
+    });
   } else {
     gateway = await startMockOmniRoute({ routes: ROUTES });
   }
@@ -753,7 +864,8 @@ try {
   if (realMode) await checkRealGateway(keys, gateway);
   else await checkTestGateway(gateway);
   if (bb.exited !== null) throw new Error(`the bb launcher exited unexpectedly (${bb.exited})`);
-  log("OK");
+  // With --record, OK follows the recordings (publishIfPassed).
+  if (!recordDir) log("OK");
 } catch (error) {
   failed = true;
   const message = error instanceof Error ? error.message : String(error);
@@ -775,6 +887,15 @@ try {
   } else {
     if (values.keep && bb && !exiting) log("--keep: the run failed, so bb is stopped and no marker is written");
     if (!(await shutdown())) failed = true;
+  }
+  if (!failed && gateway) {
+    try {
+      await publishIfPassed(gateway);
+    } catch (error) {
+      failed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("[livecheck:bb] FAILED:", redactKeys(message, keysInUse));
+    }
   }
   await gateway?.close();
 }
