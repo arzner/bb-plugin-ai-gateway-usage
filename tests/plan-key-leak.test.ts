@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  formatPlanName,
-  OmniRouteUsageAdapter,
-  textContainsKey,
-} from "../src/adapters/omniroute.js";
+import { formatPlanName, OmniRouteUsageAdapter } from "../src/adapters/omniroute.js";
+import { readingShowsKey, textContainsKey } from "../src/security/key-echo.js";
 import type { GatewayKeyTarget } from "../src/adapters/types.js";
 
 const NOW_MS = Date.parse("2026-12-17T22:00:00.000Z");
@@ -157,5 +154,81 @@ describe("plan values that contain or look like a key", () => {
     expect(textContainsKey("x-wee-y", ["wee"])).toBe(true);
     expect(textContainsKey("token", ["ok"])).toBe(false);
     expect(textContainsKey("prefixskabcdef1234suffix", [KEY])).toBe(true);
+    expect(textContainsKey("devsk-abc-12345", ["sk-abc-12345"])).toBe(true);
+    expect(textContainsKey("pro skA1b", ["sk-A1b"])).toBe(true);
+    expect(textContainsKey("pro sk a 1b", ["sk-A1b"])).toBe(true);
+    expect(textContainsKey("pro ska1bc", ["sk-A1b"])).toBe(false);
+  });
+
+  it("withholds a key re-assembled from several gateway fields after formatting", async () => {
+    const long = "sk-abc-def-123456";
+    const split = await collectWith(
+      { plan: "pro", quotas: { "sk-abc-weekly-def-123456": { usedPercentage: 10 } } },
+      long,
+    );
+    expect(split.usage.status).toBe("error");
+    expect(readingShowsKey(split, [long])).toBe(false);
+    const limit = { window: "daily", limit: 10, used: 1 };
+    const joined = await collectWith({ plan: "pro" }, long, 1.5, [
+      { ...limit, metric: "sk-abc", scope: { type: "key", value: "def-123456" } },
+      { ...limit, metric: "sk-abc", scope: { type: "model", value: "gpt" } },
+    ]);
+    expect(joined.usage.status).toBe("error");
+    expect(readingShowsKey(joined, [long])).toBe(false);
+  });
+
+  it("keeps ordinary readings with budgets and contract field names", async () => {
+    const limits = [
+      { source: "budget", metric: "usd", window: "daily", limit: 10, used: 1 },
+      { source: "key_quota", metric: "tokens", window: "weekly", limit: 1000, used: 10 },
+    ];
+    for (const key of ["limit", "status", "usage", "used", "quotas", "source"]) {
+      const result = await collectWith({ plan: "prolite" }, key, 1.5, limits);
+      expect(result.usage.status, key).toBe("ok");
+    }
+  });
+
+  it("checks fragments on the shown plan name, not on its prefix", () => {
+    expect(formatPlanName("default_antigravity_Ultra", ["sk-antigravity-2q3O0p9C"])).toBe("Ultra");
+    expect(formatPlanName("default_antigravity_2q3O0p9C", ["sk-antigravity-2q3O0p9C"])).toBeNull();
+  });
+});
+
+describe("readings cached before a key was configured", () => {
+  it("are checked against the keys configured now", async () => {
+    const { GatewayAdapterRegistry } = await import("../src/adapters/registry.js");
+    const { UsageService } = await import("../src/usage-service.js");
+    const claudeKey = "sk-test-claude-55bC76X2abcd";
+    const codex = target("sk-test-codex-0123456789");
+    const limit = { metric: "usd", window: "daily", limit: 10, used: 1 };
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) =>
+        String(input).endsWith("/v1/me/status")
+          ? Response.json({
+              apiKey: { id: "key-1" },
+              limits: [
+                { ...limit, scope: { type: "key", value: claudeKey } },
+                { ...limit, scope: { type: "model", value: "gpt" } },
+              ],
+            })
+          : new Response("Not Found", { status: 404 }),
+    });
+    let targets: GatewayKeyTarget[] = [codex];
+    const service = new UsageService({
+      registry: new GatewayAdapterRegistry([adapter]),
+      getConfig: () => ({ sourceLabel: "AI Gateway", targets }),
+      now: () => NOW_MS,
+    });
+    const codexId = service.listResources().resources[0]!.id;
+    const before = await service.getResource({ resourceId: codexId, refresh: true });
+    expect(before.usage.status).toBe("ok");
+
+    // The Claude key is configured (or rotated to) later: the cached reading
+    // of Codex must not show it.
+    targets = [codex, { ...target(claudeKey), id: "omniroute:claude-code", providerId: "claude-code" }];
+    const after = await service.getResource({ resourceId: codexId, refresh: false });
+    expect(after.usage.status).toBe("error");
+    expect(JSON.stringify(after)).not.toContain("55bC76X2");
+    service.dispose();
   });
 });

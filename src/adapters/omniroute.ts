@@ -9,6 +9,12 @@ import {
   type OmniRouteQuotaResponse,
   type OmniRouteStatusResponse,
 } from "./omniroute-schemas.js";
+import {
+  KEY_ECHO_MESSAGE,
+  normalizeForKeyMatch,
+  readingShowsKey,
+  textContainsKey,
+} from "../security/key-echo.js";
 import type {
   GatewayCollectOptions,
   GatewayKeyTarget,
@@ -157,83 +163,37 @@ function titleCaseToken(token: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
-/** Lowercase letters and digits only, so `sk-Abc_1` and `Sk Abc 1` compare equal. */
-export function normalizeForKeyMatch(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/gu, "");
-}
-
-function keyTokens(value: string): string[] {
-  return value
-    .toLowerCase()
-    .split(/[^a-z0-9]+/u)
-    .filter((token) => token.length > 0);
-}
-
-/** Normalized keys at least this long also match inside joined text. */
-const MIN_NORMALIZED_KEY_MATCH = 12;
-
 /**
- * True when `text` carries one of the keys, also reformatted (case and
- * separators changed, as the plan formatter does):
- * - the key's tokens appear as whole consecutive tokens of the text
- *   (`sk-A1b` in `Sk A1b · 7d`), so a short key never matches inside a word
- *   (`wee` in `weekly`);
- * - the whole text equals the key after normalizing;
- * - a key of 12+ normalized characters also matches inside joined text.
- */
-export function textContainsKey(
-  text: string,
-  keys: readonly string[],
-): boolean {
-  const textTokens = keyTokens(text);
-  const normalizedText = textTokens.join("");
-  return keys.some((key) => {
-    const tokens = keyTokens(key);
-    if (tokens.length === 0) {
-      return key.length > 0 && text.includes(key);
-    }
-    const normalizedKey = tokens.join("");
-    if (normalizedText === normalizedKey) {
-      return true;
-    }
-    if (
-      normalizedKey.length >= MIN_NORMALIZED_KEY_MATCH &&
-      normalizedText.includes(normalizedKey)
-    ) {
-      return true;
-    }
-    for (let start = 0; start + tokens.length <= textTokens.length; start += 1) {
-      if (tokens.every((token, offset) => textTokens[start + offset] === token)) {
-        return true;
-      }
-    }
-    return false;
-  });
-}
-
-/**
- * True when a gateway response carries one of the keys in any object key or
- * string value. Account plans are skipped: `formatPlanName` drops them on its
- * own and the reading falls back to the spend label.
+ * True when a parsed gateway response carries one of the keys in a string
+ * value or in a quota window name (the only object keys that come from the
+ * gateway; the schema's own field names are never compared). Account plans
+ * are skipped: `formatPlanName` drops them and the reading falls back to the
+ * spend label.
  */
 function gatewayDataContainsKey(
   value: unknown,
   keys: readonly string[],
-  skipPlan = false,
+  context: { inAccount?: boolean; dynamicNames?: boolean } = {},
 ): boolean {
   if (typeof value === "string") {
     return textContainsKey(value, keys);
   }
   if (Array.isArray(value)) {
-    return value.some((item) => gatewayDataContainsKey(item, keys, skipPlan));
+    return value.some((item) => gatewayDataContainsKey(item, keys, { inAccount: context.inAccount }));
   }
   if (value !== null && typeof value === "object") {
-    return Object.entries(value).some(
-      ([name, item]) =>
-        textContainsKey(name, keys) ||
-        (!(skipPlan && name === "plan") &&
-          gatewayDataContainsKey(item, keys, name === "accountQuotas" || skipPlan)),
-    );
+    return Object.entries(value).some(([name, item]) => {
+      if (context.dynamicNames && textContainsKey(name, keys)) {
+        return true;
+      }
+      if (context.inAccount && name === "plan") {
+        return false;
+      }
+      return gatewayDataContainsKey(item, keys, {
+        inAccount: context.inAccount || name === "accountQuotas",
+        dynamicNames: name === "quotas",
+      });
+    });
   }
   return false;
 }
@@ -274,8 +234,8 @@ function containsKeyFragment(plan: string, keys: readonly string[]): boolean {
 /**
  * True when a gateway-provided plan value is safe to show: short, plain
  * characters, not token-like (`sk-…`, long or long mixed letter/digit
- * fragments), and carrying no key or 8+ character run of one. Both the raw
- * value and the name left after removing known prefixes are checked.
+ * fragments), and carrying no key (raw value and the name left after
+ * removing known prefixes) or 8+ character run of one (the name shown).
  */
 function isDisplayablePlan(
   raw: string,
@@ -285,11 +245,9 @@ function isDisplayablePlan(
   if (raw.length > PLAN_MAX_LENGTH || !PLAN_ALLOWED.test(raw)) {
     return false;
   }
-  return [raw, cleaned].every(
-    (value) =>
-      !isTokenLike(value) &&
-      !textContainsKey(value, keys) &&
-      !containsKeyFragment(value, keys),
+  return (
+    [raw, cleaned].every((value) => !isTokenLike(value) && !textContainsKey(value, keys)) &&
+    !containsKeyFragment(cleaned, keys)
   );
 }
 
@@ -1870,8 +1828,7 @@ function errorResult(
   };
 }
 
-const KEY_ECHO_MESSAGE =
-  "OmniRoute echoed a configured virtual key in its response; the reading is withheld.";
+
 
 function resolveObservedAt(
   primaryAccount: OmniRouteAccountQuota | null,
@@ -1907,7 +1864,12 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     options: GatewayCollectOptions,
   ): Promise<GatewayUsageResult> {
     try {
-      return await this.collectReading(target, options);
+      const result = await this.collectReading(target, options);
+      // A key re-assembled from several gateway fields only shows after
+      // formatting: check what would be displayed as well.
+      return readingShowsKey(result, [target.apiKey, ...(options.knownKeys ?? [])])
+        ? errorResult(KEY_ECHO_MESSAGE)
+        : result;
     } catch (error) {
       if (error instanceof InvalidReadingError) {
         return errorResult(
@@ -1997,7 +1959,7 @@ export class OmniRouteUsageAdapter implements GatewayUsageAdapter {
     // Every configured key, checked locally only: gateway-provided text that
     // carries one of them (even reformatted) is never shown or cached.
     const keys = [target.apiKey, ...(options.knownKeys ?? [])];
-    if (gatewayDataContainsKey(status, keys, false)) {
+    if (gatewayDataContainsKey(status, keys)) {
       return errorResult(KEY_ECHO_MESSAGE);
     }
     const expectedProvider = canonicalizeProvider(

@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import type { GatewayAdapterRegistry } from "./adapters/registry.js";
 import type { GatewayKeyTarget, GatewayUsageResult } from "./adapters/types.js";
+import { KEY_ECHO_MESSAGE, readingShowsKey } from "./security/key-echo.js";
 import type { UsageResource } from "./contract.js";
 
 type PluginKvStorage = BbPluginApi["storage"]["kv"];
@@ -440,7 +441,37 @@ export class UsageService {
     };
   }
 
+  /**
+   * A reading, checked against the keys configured now: one cached or fetched
+   * before a key was added or rotated must not show it either.
+   */
   async getResource(
+    input: {
+      resourceId: string;
+      refresh: boolean;
+    },
+    callerSignal?: AbortSignal,
+  ): Promise<GatewayUsageResult> {
+    const result = await this.getResourceUnchecked(input, callerSignal);
+    const keys = this.getConfig().targets.map((target) => target.apiKey);
+    if (!readingShowsKey(result, keys)) {
+      return result;
+    }
+    this.cache.delete(input.resourceId);
+    return {
+      accountKey: null,
+      observedAt: null,
+      usage: {
+        status: "error",
+        plan: null,
+        accountEmail: null,
+        planLabel: null,
+        message: KEY_ECHO_MESSAGE,
+      },
+    };
+  }
+
+  private async getResourceUnchecked(
     input: {
       resourceId: string;
       refresh: boolean;

@@ -4,7 +4,7 @@ Each release notes the BB version it was verified against.
 
 ## Unreleased
 
-- Never show a configured key (of any target) through gateway-provided text: a plan that carries a key (verbatim or reformatted, also after its `default_`/provider prefix, or an 8+ character run of it) or looks like a token is dropped and the badge falls back to the 7d spend; any other gateway field that carries one withholds the reading with an error. Short keys match only as whole tokens, so ordinary words never trigger it (#10).
+- Never show a configured key (of any target) through gateway-provided text: a plan that carries a key (verbatim or reformatted, also after its `default_`/provider prefix, or an 8+ character run of it in the shown name) or looks like a token is dropped and the badge falls back to the 7d spend; any other gateway value that carries one, or a displayed text that does after formatting (also in cached readings, against the keys configured now), withholds the reading with an error (#10).
 
 ## 0.1.1 (bb 0.52.0)
 
