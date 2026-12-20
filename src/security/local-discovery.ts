@@ -142,6 +142,11 @@ function hasRelativeTraversalSegments(filePath: string): boolean {
   return rawSegments.some((segment) => segment === "." || segment === "..");
 }
 
+/** Quote a path as one POSIX shell argument, for copy-paste fix suggestions. */
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 function checkFileMode(
   filePath: string,
   mode: number,
@@ -158,7 +163,7 @@ function checkFileMode(
     return {
       ok: false,
       reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are not allowed (expected 0600 or 0400). Fix with: chmod 600 '${filePath}'`,
+      message: `Refusing to read ${filePath}: permissions ${octal} are not allowed (expected 0600 or 0400). Fix with: chmod 600 ${shellQuote(filePath)}`,
     };
   }
   if (!requireStrictPermissions && rejectGroupWorldWritable && (mode & 0o022) !== 0) {
@@ -166,7 +171,7 @@ function checkFileMode(
     return {
       ok: false,
       reason: "permissive_mode",
-      message: `Refusing to read ${filePath}: permissions ${octal} are group- or world-writable. Fix with: chmod go-w '${filePath}'`,
+      message: `Refusing to read ${filePath}: permissions ${octal} are group- or world-writable. Fix with: chmod go-w ${shellQuote(filePath)}`,
     };
   }
   return { ok: true };
@@ -258,7 +263,7 @@ function inspectPathSegmentsForSymlinks(
           message:
             `Refusing to read through group- or world-writable directory without sticky bit (${octal}): ${current}. ` +
             "Other users who can write there could swap the files read from it. If the directory's group is yours alone " +
-            `(for example a private group with umask 002), remove group and other write access: chmod go-w '${current}'`,
+            `(for example a private group with umask 002), remove group and other write access: chmod go-w ${shellQuote(current)}`,
         };
       }
 
@@ -268,7 +273,9 @@ function inspectPathSegmentsForSymlinks(
         return {
           ok: false,
           reason: "permissive_mode",
-          message: `Refusing to read secret file directly inside world-writable directory (${octal}): ${current}`,
+          message:
+            `Refusing to read secret file directly inside world-writable directory (${octal}): ${current}. ` +
+            "Keep secret files in a private directory such as ~/.config/bb (mode 0700).",
         };
       }
 
