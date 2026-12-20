@@ -24,8 +24,6 @@
  *   --keys-file <path>   0600 dotenv file with dedicated test keys:
  *                        OMNIROUTE_API_KEY (Codex), OMNIROUTE_CLAUDE_KEY
  *                        (Claude Code), GEMINI_API_KEY (Antigravity); any subset
- *   --record <dir>       save sanitized copies of the gateway's responses here
- *                        (alias: --record-fixtures)
  *
  * Test gateway mode checks Codex and Antigravity readings from secret
  * settings, Claude Code from the fake HOME's standard discovery files, error
@@ -88,8 +86,6 @@ const { values } = parseArgs({
     keep: { type: "boolean", default: false },
     gateway: { type: "string" },
     "keys-file": { type: "string" },
-    record: { type: "string" },
-    "record-fixtures": { type: "string" },
   },
 });
 
@@ -104,12 +100,8 @@ const realMode = values.gateway !== undefined;
 if (realMode !== (values["keys-file"] !== undefined)) {
   throw new Error("--gateway and --keys-file go together");
 }
-const recordOption = values.record ?? values["record-fixtures"];
-if (recordOption && !realMode) {
-  throw new Error("--record needs --gateway and --keys-file");
-}
 if (values.keep && realMode) {
-  // The recording proxy the plugin talks to ends with this process; a kept bb
+  // The proxy the plugin talks to ends with this process; a kept bb
   // would later send the keys to whatever process takes over that port.
   throw new Error("--keep cannot be combined with --gateway");
 }
@@ -563,7 +555,7 @@ async function checkTestGateway(gateway) {
 
 const PROVIDER_IDS = { codex: "codex", claude: "claude-code", antigravity: "acp-antigravity" };
 
-async function checkRealGateway(keys, proxy, recordDir) {
+async function checkRealGateway(keys, proxy) {
   const secrets = Object.values(keys).filter(Boolean);
   await waitForRunning();
 
@@ -582,16 +574,7 @@ async function checkRealGateway(keys, proxy, recordDir) {
   }
   const logFiles = await checkNoLeaks(secrets);
   lines.push(`no key in RPC output, plugin settings, plugin logs, or ${logFiles} bb log file(s) (${proxy.requests.length} gateway requests)`);
-  if (recordDir) {
-    if (proxy.recordErrors.length > 0) throw new Error(`recording failed: ${proxy.recordErrors[0]}`);
-    const statusRecordings = [...new Set(proxy.recorded.filter((r) => r.url === "/v1/me/status").map((r) => r.key))].sort();
-    assert.deepEqual(
-      statusRecordings,
-      [...new Set(secrets)].map((_, index) => `key${index + 1}`).sort(),
-      "every key must have exactly one recorded /v1/me/status response",
-    );
-    lines.push(`recorded ${proxy.recorded.length} sanitized response(s) into ${recordDir}`);
-  }
+  if (proxy.rejected.length > 0) throw new Error(`the proxy refused a request: ${proxy.rejected[0]}`);
   summary(lines);
 }
 
@@ -613,14 +596,13 @@ try {
     if (!existsSync(join(ROOT, "dist", file))) throw new Error(`dist/${file} is missing; run npm run build first`);
   }
   let keys;
-  let recordDir;
   if (realMode) {
     keys = readKeysFile(values["keys-file"]);
     keysInUse = Object.values(keys).filter(Boolean);
-    recordDir = recordOption ? resolve(recordOption) : undefined;
-    // The plugin talks to a local proxy that forwards to the real gateway, so
-    // responses can be recorded without the plugin knowing.
-    gateway = await startMockOmniRoute({ upstream: gatewayUrl, recordDir, secrets: keysInUse });
+    // The plugin talks to a local proxy that forwards only OmniRoute's
+    // self-service paths to the real gateway, never follows redirects, and
+    // refuses any key that is not in the keys file.
+    gateway = await startMockOmniRoute({ upstream: gatewayUrl, secrets: keysInUse });
   } else {
     gateway = await startMockOmniRoute({ routes: ROUTES });
   }
@@ -638,7 +620,7 @@ try {
   await bbCli(["plugin", "install", ROOT, "--yes"]);
   assert.ok(await pluginEntry(), "the plugin is not installed in the test bb");
   log("plugin installed from", ROOT);
-  if (realMode) await checkRealGateway(keys, gateway, recordDir);
+  if (realMode) await checkRealGateway(keys, gateway);
   else await checkTestGateway(gateway);
   if (bb.exited !== null) throw new Error(`the bb launcher exited unexpectedly (${bb.exited})`);
   log("OK");
