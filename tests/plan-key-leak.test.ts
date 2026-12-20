@@ -191,6 +191,7 @@ describe("plan values that contain or look like a key", () => {
   it("checks fragments on the shown plan name, not on its prefix", () => {
     expect(formatPlanName("default_antigravity_Ultra", ["sk-antigravity-2q3O0p9C"])).toBe("Ultra");
     expect(formatPlanName("default_antigravity_2q3O0p9C", ["sk-antigravity-2q3O0p9C"])).toBeNull();
+    expect(formatPlanName("default_ sk-xn38w5mQ-pPt4aY2g-943aqGEp", [KEY])).toBeNull();
   });
 });
 
@@ -229,6 +230,90 @@ describe("readings cached before a key was configured", () => {
     const after = await service.getResource({ resourceId: codexId, refresh: false });
     expect(after.usage.status).toBe("error");
     expect(JSON.stringify(after)).not.toContain("55bC76X2");
+    service.dispose();
+  });
+
+  it("withhold a cached plan carrying a run of a key configured later", async () => {
+    const { GatewayAdapterRegistry } = await import("../src/adapters/registry.js");
+    const { UsageService } = await import("../src/usage-service.js");
+    const later = "sk-89su4nq6jP-Qyy77cQwQ4-55bC76X2";
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) =>
+        String(input).endsWith("/v1/me/status")
+          ? Response.json({
+              usage: { weekly: { costUsd: 1.5 } },
+              accountQuotas: [
+                { provider: "codex", plan: "89su4nq6jP", quotas: { weekly: { usedPercentage: 5 } } },
+              ],
+            })
+          : new Response("Not Found", { status: 404 }),
+    });
+    const codex = target("sk-test-codex-0123456789");
+    let targets: GatewayKeyTarget[] = [codex];
+    const service = new UsageService({
+      registry: new GatewayAdapterRegistry([adapter]),
+      getConfig: () => ({ sourceLabel: "AI Gateway", targets }),
+      now: () => NOW_MS,
+    });
+    const codexId = service.listResources().resources[0]!.id;
+    expect((await service.getResource({ resourceId: codexId, refresh: true })).usage.planLabel).toBe(
+      "89su4nq6jp · 7d $1.50",
+    );
+    targets = [codex, { ...target(later), id: "omniroute:claude-code", providerId: "claude-code" }];
+    const after = await service.getResource({ resourceId: codexId, refresh: false });
+    expect(after.usage.status).toBe("error");
+    expect(JSON.stringify(after).toLowerCase()).not.toContain("89su4nq6jp");
+    service.dispose();
+  });
+
+  it("check a reading against keys added during the request, before caching it", async () => {
+    const { GatewayAdapterRegistry } = await import("../src/adapters/registry.js");
+    const { UsageService } = await import("../src/usage-service.js");
+    const later = "sk-test-claude-55bC76X2abcd";
+    const limit = { metric: "usd", window: "daily", limit: 10, used: 1 };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    const adapter = new OmniRouteUsageAdapter({
+      fetchImpl: async (input) => {
+        if (!String(input).endsWith("/v1/me/status")) return new Response("Not Found", { status: 404 });
+        calls += 1;
+        if (calls === 1) {
+          await gate;
+          return Response.json({
+            limits: [
+              { ...limit, scope: { type: "key", value: later } },
+              { ...limit, scope: { type: "model", value: "gpt" } },
+            ],
+          });
+        }
+        return new Response("Bad Gateway", { status: 502 });
+      },
+    });
+    const codex = target("sk-test-codex-0123456789");
+    let targets: GatewayKeyTarget[] = [codex];
+    const service = new UsageService({
+      registry: new GatewayAdapterRegistry([adapter]),
+      getConfig: () => ({ sourceLabel: "AI Gateway", targets }),
+      now: () => NOW_MS,
+      refreshMinIntervalMs: 0,
+    });
+    const codexId = service.listResources().resources[0]!.id;
+    const caller = new AbortController();
+    const pending = service.getResource({ resourceId: codexId, refresh: true }, caller.signal);
+    targets = [codex, { ...target(later), id: "omniroute:claude-code", providerId: "claude-code" }];
+    caller.abort(new Error("client gone"));
+    await expect(pending).rejects.toThrow("client gone");
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // The blocked reading is no successful observation, and the key is gone
+    // from the configuration: still nothing of it is served.
+    targets = [codex];
+    const next = await service.getResource({ resourceId: codexId, refresh: true });
+    expect(next.usage.status).toBe("error");
+    expect(next.observedAt).toBeNull();
+    expect(JSON.stringify(next)).not.toContain("55bC76X2");
     service.dispose();
   });
 });

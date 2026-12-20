@@ -10,6 +10,7 @@ import {
   type OmniRouteStatusResponse,
 } from "./omniroute-schemas.js";
 import {
+  containsKeyFragment,
   KEY_ECHO_MESSAGE,
   normalizeForKeyMatch,
   readingShowsKey,
@@ -202,11 +203,9 @@ const PLAN_MAX_LENGTH = 40;
 const PLAN_ALLOWED = /^[A-Za-z0-9 ._+-]+$/u;
 const PLAN_MAX_TOKEN_LENGTH = 24;
 const PLAN_MIXED_TOKEN_LENGTH = 12;
-/** A run of this many normalized key characters inside a plan is a leak. */
-const PLAN_KEY_FRAGMENT = 8;
-
 function isTokenLike(plan: string): boolean {
-  if (/^sk[-_.]/iu.test(plan)) {
+  // `sk-` at the start of any token, also after a prefix (`default_ sk-…`).
+  if (/(?:^|[ ._+-])sk[-_.]/iu.test(plan)) {
     return true;
   }
   return plan.split(/[ ._+-]+/u).some(
@@ -216,19 +215,6 @@ function isTokenLike(plan: string): boolean {
         /[a-z]/iu.test(token) &&
         /\d/u.test(token)),
   );
-}
-
-function containsKeyFragment(plan: string, keys: readonly string[]): boolean {
-  const normalizedPlan = normalizeForKeyMatch(plan);
-  return keys.some((key) => {
-    const normalizedKey = normalizeForKeyMatch(key);
-    for (let i = 0; i + PLAN_KEY_FRAGMENT <= normalizedKey.length; i += 1) {
-      if (normalizedPlan.includes(normalizedKey.slice(i, i + PLAN_KEY_FRAGMENT))) {
-        return true;
-      }
-    }
-    return false;
-  });
 }
 
 /**

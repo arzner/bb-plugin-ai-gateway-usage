@@ -68,6 +68,23 @@ export function textContainsKey(
   });
 }
 
+/** A run of this many normalized key characters inside a plan name is a leak. */
+const PLAN_KEY_FRAGMENT = 8;
+
+/** True when `text` contains a run of 8+ normalized characters of one of the keys. */
+export function containsKeyFragment(text: string, keys: readonly string[]): boolean {
+  const normalizedText = normalizeForKeyMatch(text);
+  return keys.some((key) => {
+    const normalizedKey = normalizeForKeyMatch(key);
+    for (let i = 0; i + PLAN_KEY_FRAGMENT <= normalizedKey.length; i += 1) {
+      if (normalizedText.includes(normalizedKey.slice(i, i + PLAN_KEY_FRAGMENT))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
 /**
  * True when a reading the plugin is about to show carries one of the keys of
  * 12+ normalized characters in a text it displays (plan label, message,
@@ -78,13 +95,19 @@ export function readingShowsKey(
   result: GatewayUsageResult,
   keys: readonly string[],
 ): boolean {
+  const usage = result.usage;
+  // The plan part of the badge (before the spend) may also not carry a run of
+  // a key configured after the reading was made.
+  const plan = (usage.planLabel ?? "").replace(/(?:^| · )7d ≥?\$[\d.]+$/u, "");
+  if (plan.length > 0 && containsKeyFragment(plan, keys)) {
+    return true;
+  }
   const longKeys = keys.filter(
     (key) => normalizeForKeyMatch(key).length >= MIN_OUTPUT_KEY_MATCH,
   );
   if (longKeys.length === 0) {
     return false;
   }
-  const usage = result.usage;
   const texts: string[] = [usage.planLabel ?? ""];
   if (usage.status === "ok") {
     for (const window of usage.windows) {
@@ -95,4 +118,3 @@ export function readingShowsKey(
   }
   return texts.some((text) => textContainsKey(text, longKeys));
 }
-

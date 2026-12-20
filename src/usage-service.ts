@@ -181,6 +181,20 @@ function raceWithSignal<T>(
   });
 }
 
+function keyEchoResult(): GatewayUsageResult {
+  return {
+    accountKey: null,
+    observedAt: null,
+    usage: {
+      status: "error",
+      plan: null,
+      accountEmail: null,
+      planLabel: null,
+      message: KEY_ECHO_MESSAGE,
+    },
+  };
+}
+
 export class UsageService {
   private readonly registry: GatewayAdapterRegistry;
   private readonly getConfig: UsageServiceOptions["getConfig"];
@@ -453,22 +467,15 @@ export class UsageService {
     callerSignal?: AbortSignal,
   ): Promise<GatewayUsageResult> {
     const result = await this.getResourceUnchecked(input, callerSignal);
-    const keys = this.getConfig().targets.map((target) => target.apiKey);
-    if (!readingShowsKey(result, keys)) {
+    if (!readingShowsKey(result, this.currentKeys())) {
       return result;
     }
     this.cache.delete(input.resourceId);
-    return {
-      accountKey: null,
-      observedAt: null,
-      usage: {
-        status: "error",
-        plan: null,
-        accountEmail: null,
-        planLabel: null,
-        message: KEY_ECHO_MESSAGE,
-      },
-    };
+    return keyEchoResult();
+  }
+
+  private currentKeys(): string[] {
+    return this.getConfig().targets.map((target) => target.apiKey);
   }
 
   private async getResourceUnchecked(
@@ -536,13 +543,20 @@ export class UsageService {
     const controller = new AbortController();
     const fetchPromise = (async (): Promise<GatewayUsageResult> => {
       try {
-        const result = await adapter.collect(target, {
+        const collected = await adapter.collect(target, {
           knownKeys: this.getConfig().targets.map((t) => t.apiKey),
           refresh: input.refresh,
           signal: controller.signal,
           nowMs: this.now(),
           now: this.now,
         });
+
+        // Checked again against the keys configured now (one may have been
+        // added or rotated during the request), before anything is cached or
+        // counted as a successful observation, whoever is still waiting.
+        const result = readingShowsKey(collected, this.currentKeys())
+          ? keyEchoResult()
+          : collected;
 
         const completedAtMs = this.now();
         const currentBinding = this.targetBindings.get(logicalId);
