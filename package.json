@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-ai-gateway-usage",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Show AI gateway subscription windows, quota shares, and virtual-key spend in BB's Provider usage card. Supports OmniRoute.",
   "type": "module",
   "license": "MIT",
