@@ -51,6 +51,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Install the bb CLI the plugin targets
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
       - run: npm run build
       - name: Live check on a throwaway bb (test gateway)
         run: npm run livecheck:bb -- --out livecheck-report
