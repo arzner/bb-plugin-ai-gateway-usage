@@ -12,7 +12,8 @@
  * - identifiers and free text of any type (ids, names, labels, connection
  *   ids, pool names, slots, scope values) always become aliases (`conn-x1`,
  *   `pool-x1`; numbers from 9001) from one alias table per run, so a value
- *   seen in /v1/me/status and /v1/me/quota/<provider> keeps one alias;
+ *   seen in /v1/me/status and /v1/me/quota/<provider> keeps one alias (slots
+ *   are compared untrimmed, so they have aliases of their own);
  * - fields the adapter reads meaning from (providers, metrics, windows, units,
  *   sources, share status, quota window names, model window labels, …) keep
  *   only values from explicit lists, the way the adapter compares them;
