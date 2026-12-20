@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   discoverLocalOmniRoute,
   parseClaudeSettings,
@@ -15,12 +15,13 @@ const GW = "https://gateway.example.com";
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-function settings(): PluginSettingsSnapshot {
+function settings(overrides: Partial<PluginSettingsSnapshot> = {}): PluginSettingsSnapshot {
   return {
     sourceLabel: "AI Gateway",
     autoDiscoverLocalOmniRoute: true,
@@ -29,6 +30,7 @@ function settings(): PluginSettingsSnapshot {
     omnirouteClaudeKey: undefined,
     omnirouteAntigravityKey: undefined,
     extraTargetsJson: "[]",
+    ...overrides,
   };
 }
 
@@ -95,7 +97,9 @@ describe("Claude Code gateway URL from settings.json", () => {
       },
     });
     const discovered = discoverLocalOmniRoute({ homeDir });
-    expect(discovered.providerUrls.claude).toEqual({ baseUrl: GW, tainted: false });
+    expect(discovered.claudeKeyUrl).toEqual({ baseUrl: GW, tainted: false });
+    // Bound to the discovered key only, not to the provider.
+    expect(discovered.providerUrls.claude).toEqual({ baseUrl: undefined, tainted: false });
     expect(discovered.warnings).toEqual([]);
 
     const resolved = resolveGatewayConfig(settings(), { homeDir });
@@ -112,13 +116,13 @@ describe("Claude Code gateway URL from settings.json", () => {
         env: { ANTHROPIC_BASE_URL: GW },
       },
     });
-    expect(discoverLocalOmniRoute({ homeDir: viaCommand }).providerUrls.claude.baseUrl).toBe(GW);
+    expect(discoverLocalOmniRoute({ homeDir: viaCommand }).claudeKeyUrl.baseUrl).toBe(GW);
 
     const inline = makeHost({
       claudeKey: "sk-claude",
       claudeSettings: { env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } },
     });
-    expect(discoverLocalOmniRoute({ homeDir: inline }).providerUrls.claude.baseUrl).toBe(GW);
+    expect(discoverLocalOmniRoute({ homeDir: inline }).claudeKeyUrl.baseUrl).toBe(GW);
   });
 
   it("does not use the URL when Claude Code's key source cannot be verified", () => {
@@ -133,7 +137,7 @@ describe("Claude Code gateway URL from settings.json", () => {
         claudeSettings,
       });
       const discovered = discoverLocalOmniRoute({ homeDir });
-      expect(discovered.providerUrls.claude).toEqual({ baseUrl: undefined, tainted: false });
+      expect(discovered.claudeKeyUrl).toEqual({ baseUrl: undefined, tainted: false });
       expect(discovered.warnings.some((w) => w.includes("Did not use ANTHROPIC_BASE_URL"))).toBe(
         true,
       );
@@ -177,8 +181,8 @@ describe("Claude Code gateway URL from settings.json", () => {
       claudeSettings: { env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_API_KEY: "sk-other" } },
     });
     const discovered = discoverLocalOmniRoute({ homeDir });
-    expect(discovered.providerUrls.claude.tainted).toBe(true);
-    expect(discovered.providerUrls.claude.baseUrl).toBeUndefined();
+    expect(discovered.claudeKeyUrl.tainted).toBe(true);
+    expect(discovered.claudeKeyUrl.baseUrl).toBeUndefined();
     expect(discovered.warnings.some((w) => w.includes("sends a different key"))).toBe(true);
     expect(JSON.stringify(discovered.warnings)).not.toContain("sk-");
     expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
@@ -215,14 +219,131 @@ describe("Claude Code gateway URL from settings.json", () => {
       JSON.stringify({ env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } }),
       { mode: 0o600 },
     );
-    expect(
-      discoverLocalOmniRoute({ homeDir, claudeConfigDir: configDir }).providerUrls.claude.baseUrl,
-    ).toBe(GW);
-    expect(discoverLocalOmniRoute({ homeDir }).providerUrls.claude.baseUrl).toBeUndefined();
+    expect(discoverLocalOmniRoute({ homeDir, claudeConfigDir: configDir }).claudeKeyUrl.baseUrl).toBe(
+      GW,
+    );
+    expect(discoverLocalOmniRoute({ homeDir }).claudeKeyUrl.baseUrl).toBeUndefined();
 
     const relative = discoverLocalOmniRoute({ homeDir, claudeConfigDir: "claude-config" });
     expect(relative.providerUrls.claude.tainted).toBe(true);
     expect(relative.warnings.some((w) => w.includes("CLAUDE_CONFIG_DIR"))).toBe(true);
+  });
+
+  it("recognizes only exact readers of the key file in apiKeyHelper", () => {
+    const bound = (claudeSettings: unknown, helperScript?: string) =>
+      discoverLocalOmniRoute({
+        homeDir: makeHost({ claudeKey: "sk-claude", claudeSettings, helperScript }),
+      }).claudeKeyUrl.baseUrl === GW;
+    const env = { ANTHROPIC_BASE_URL: GW };
+    for (const command of [
+      "cat ~/.config/bb/omniroute-claude.key",
+      'cat "$HOME/.config/bb/omniroute-claude.key"',
+      'exec /usr/bin/tr -d "\\r\\n" < "$HOME/.config/bb/omniroute-claude.key"',
+    ]) {
+      expect(bound({ apiKeyHelper: command, env }), command).toBe(true);
+    }
+    for (const command of [
+      "cat ~/.config/bb/omniroute-claude.key.old",
+      "cat ~/.config/bb/omniroute-claude.key; echo sk-other",
+      "~/bin/omniroute-claude.key-helper",
+      "cat ~/other/.config/bb/omniroute-claude.key",
+    ]) {
+      expect(bound({ apiKeyHelper: command, env }), command).toBe(false);
+    }
+    const helper = { apiKeyHelper: "~/.local/libexec/claude-key", env };
+    expect(bound(helper, HELPER_READING_KEY_FILE)).toBe(true);
+    expect(
+      bound(helper, "#!/bin/sh\n# reads ~/.config/bb/omniroute-claude.key\necho sk-other\n"),
+    ).toBe(false);
+    expect(bound(helper, `${HELPER_READING_KEY_FILE}echo sk-other\n`)).toBe(false);
+    expect(bound(helper, "#!/usr/bin/python3\nprint(open('.config/bb/omniroute-claude.key').read())\n")).toBe(
+      false,
+    );
+    expect(bound({ apiKeyHelper: "~/.local/../.local/libexec/claude-key", env }, HELPER_READING_KEY_FILE)).toBe(
+      false,
+    );
+  });
+
+  it("never gives the settings.json URL to another Claude key", () => {
+    const homeDir = makeHost({
+      claudeKey: "sk-claude",
+      claudeSettings: { env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } },
+    });
+    // An explicit key replaces the discovered one: it gets no URL from settings.json.
+    const explicit = resolveGatewayConfig(settings({ omnirouteClaudeKey: "sk-explicit" }), { homeDir });
+    expect(explicit.targets).toEqual([]);
+    // An extra target with another key file gets none either.
+    const keyFile = path.join(homeDir, ".config", "bb", "other.key");
+    fs.writeFileSync(keyFile, "sk-other\n", { mode: 0o600 });
+    const extra = resolveGatewayConfig(
+      settings({
+        extraTargetsJson: JSON.stringify([
+          { id: "claude-2", providerId: "claude-code", gatewayProviderHint: "claude", keyFile },
+        ]),
+      }),
+      { homeDir },
+    );
+    expect(extra.targets.map((t) => [t.id, t.apiKey === "sk-claude"])).toEqual([
+      ["omniroute:claude-code", true],
+    ]);
+  });
+
+  it("keeps a runtime env URL for an explicit key when no key file exists", () => {
+    const homeDir = makeHost({
+      runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
+      claudeSettings: { env: { ANTHROPIC_API_KEY: "sk-explicit" } },
+    });
+    const resolved = resolveGatewayConfig(settings({ omnirouteClaudeKey: "sk-explicit" }), { homeDir });
+    expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([["omniroute:claude-code", GW]]);
+  });
+
+  it("keeps the runtime env URL for other keys when Claude Code sends another inline key", () => {
+    const homeDir = makeHost({
+      runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
+      claudeKey: "sk-claude",
+      claudeSettings: { env: { ANTHROPIC_API_KEY: "sk-explicit" } },
+    });
+    const discovered = discoverLocalOmniRoute({ homeDir });
+    expect(discovered.providerUrls.claude).toEqual({ baseUrl: GW, tainted: false });
+    expect(discovered.claudeKeyUrl.tainted).toBe(true);
+    const resolved = resolveGatewayConfig(settings({ omnirouteClaudeKey: "sk-explicit" }), { homeDir });
+    expect(resolved.targets.map((t) => [t.id, t.apiKey])).toEqual([["omniroute:claude-code", "sk-explicit"]]);
+  });
+
+  it("takes CLAUDE_CONFIG_DIR as is, never normalized", () => {
+    const homeDir = makeHost({ claudeKey: "sk-claude" });
+    const real = path.join(homeDir, "custom");
+    fs.mkdirSync(real, { mode: 0o700 });
+    fs.writeFileSync(
+      path.join(real, "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } }),
+      { mode: 0o600 },
+    );
+    fs.symlinkSync(path.join(homeDir, ".claude"), path.join(homeDir, "link"));
+    for (const dir of [`${homeDir}/link/../custom`, `${homeDir}/./custom`, `${real} `]) {
+      const discovered = discoverLocalOmniRoute({ homeDir, claudeConfigDir: dir });
+      expect(discovered.claudeKeyUrl.baseUrl, dir).toBeUndefined();
+    }
+    expect(discoverLocalOmniRoute({ homeDir, claudeConfigDir: `${real}/` }).claudeKeyUrl.baseUrl).toBe(GW);
+  });
+
+  it("reads CLAUDE_CONFIG_DIR from the environment only for the real home", () => {
+    const homeDir = makeHost({ claudeKey: "sk-claude" });
+    const dir = path.join(homeDir, "env-config");
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(
+      path.join(dir, "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } }),
+      { mode: 0o600 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    // An explicit homeDir ignores the environment.
+    expect(discoverLocalOmniRoute({ homeDir }).claudeKeyUrl.baseUrl).toBeUndefined();
+    vi.stubEnv("HOME", homeDir);
+    const fromEnv = discoverLocalOmniRoute({});
+    expect(fromEnv.claudeKeyUrl.baseUrl).toBe(GW);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", "relative/dir");
+    expect(discoverLocalOmniRoute({}).warnings.some((w) => w.includes("CLAUDE_CONFIG_DIR"))).toBe(true);
   });
 
   it("parses only the fields that matter, with a BOM and unknown fields", () => {

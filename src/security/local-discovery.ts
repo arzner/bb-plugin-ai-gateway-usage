@@ -56,6 +56,12 @@ export interface DiscoveredOmniRouteConfig {
     claude: DiscoveredProviderUrlState;
     antigravity: DiscoveredProviderUrlState;
   };
+  /**
+   * URL state for the discovered Claude key only: like `providerUrls.claude`,
+   * plus Claude Code's settings.json URL when those settings bind it to this
+   * very key. Never used for any other key.
+   */
+  claudeKeyUrl: DiscoveredProviderUrlState;
   codexKey?: string;
   claudeKey?: string;
   antigravityKey?: string;
@@ -1035,14 +1041,82 @@ export function parseClaudeSettings(content: string): ParsedClaudeSettings {
 /** How Claude Code's settings relate to the discovered Claude key. */
 type ClaudeKeyBinding = "bound" | "other_key" | "unknown";
 
+const SHELL_KEY_PATHS = (homeDir: string): string[] => {
+  const relative = `.config/bb/${CLAUDE_KEY_FILE_NAME}`;
+  const absolute = `${homeDir.replace(/\/+$/u, "")}/${relative}`;
+  return [
+    `~/${relative}`,
+    `$HOME/${relative}`,
+    `"$HOME/${relative}"`,
+    `\${HOME}/${relative}`,
+    `"\${HOME}/${relative}"`,
+    absolute,
+    `"${absolute}"`,
+    `'${absolute}'`,
+  ];
+};
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * The one command that prints the key file and nothing else, in the forms
+ * bb hosts use: `cat <path>` or `tr -d "\r\n" < <path>`, optionally with
+ * `exec` and `/bin/` or `/usr/bin/`, where `<path>` is exactly
+ * `~/.config/bb/omniroute-claude.key` (as `~/…`, `$HOME/…`, `${HOME}/…`, or the
+ * absolute path; quoted or not).
+ */
+function isKeyFileReaderCommand(command: string, homeDir: string): boolean {
+  const keyPath = `(?:${SHELL_KEY_PATHS(homeDir).map(escapeRegExp).join("|")})`;
+  const bin = "(?:/usr/bin/|/bin/)?";
+  const newlines = `(?:"\\\\r\\\\n"|'\\\\r\\\\n'|"\\\\n"|'\\\\n'|"\\\\n\\\\r"|'\\\\n\\\\r')`;
+  const reader = new RegExp(
+    `^(?:exec\\s+)?(?:${bin}cat\\s+${keyPath}|${bin}tr\\s+-d\\s+${newlines}\\s*<\\s*${keyPath})$`,
+    "u",
+  );
+  return reader.test(command.trim());
+}
+
+const SHEBANG = /^#!(?:\/bin\/(?:ba)?sh|\/usr\/bin\/env\s+(?:ba)?sh)$/u;
+const SET_LINE = /^set(?:\s+-[eufo]+(?:\s+pipefail)?)+$/u;
+
+/**
+ * True when a helper script does nothing but print the key file: a shell
+ * shebang, optional `set -e…` lines, comments, and exactly one reader
+ * command (see `isKeyFileReaderCommand`). Nothing is executed.
+ */
+function isKeyFileReaderScript(content: string, homeDir: string): boolean {
+  const lines = content.replace(/^\uFEFF/u, "").split(/\r?\n/u);
+  if (!SHEBANG.test((lines[0] ?? "").trim())) {
+    return false;
+  }
+  let readers = 0;
+  for (const raw of lines.slice(1)) {
+    const line = raw.trim();
+    if (line.length === 0 || line.startsWith("#")) {
+      continue;
+    }
+    if (SET_LINE.test(line)) {
+      continue;
+    }
+    if (!isKeyFileReaderCommand(line, homeDir)) {
+      return false;
+    }
+    readers += 1;
+  }
+  return readers === 1;
+}
+
 /**
  * Decide whether Claude Code sends the discovered key:
  * - inline keys in `settings.json`: bound only when they all equal it;
  *   any other inline key means Claude Code uses another key;
- * - otherwise `apiKeyHelper`: bound when the command, or the script it names
- *   (a single absolute or `~/` path, read with the same file checks), reads
- *   `~/.config/bb/omniroute-claude.key`;
- * - anything else cannot be verified.
+ * - otherwise `apiKeyHelper`: bound when it is itself a reader of
+ *   `~/.config/bb/omniroute-claude.key`, or a single absolute or `~/` path
+ *   (no `.`/`..` segments) to a script that is one (read with the same file
+ *   checks, never executed);
+ * - anything else, or no discovered key, cannot be verified.
  */
 function resolveClaudeKeyBinding(
   settings: ParsedClaudeSettings,
@@ -1050,43 +1124,55 @@ function resolveClaudeKeyBinding(
   homeDir: string,
   expectedUid: number | undefined,
 ): ClaudeKeyBinding {
-  if (settings.inlineKeys.length > 0) {
-    return claudeKey !== undefined &&
-      settings.inlineKeys.every((key) => key === claudeKey)
-      ? "bound"
-      : "other_key";
-  }
-  const helper = nonEmptyString(settings.apiKeyHelper);
-  if (helper === undefined) {
+  if (claudeKey === undefined) {
     return "unknown";
   }
-  if (helper.includes(CLAUDE_KEY_FILE_NAME)) {
+  if (settings.inlineKeys.length > 0) {
+    return settings.inlineKeys.every((key) => key === claudeKey) ? "bound" : "other_key";
+  }
+  const helper = settings.apiKeyHelper?.trim();
+  if (!helper) {
+    return "unknown";
+  }
+  if (isKeyFileReaderCommand(helper, homeDir)) {
     return "bound";
   }
-  if (!/^(?:\/|~\/)[^\s'"`$;&|<>()\\]+$/u.test(helper)) {
+  if (
+    !/^(?:\/|~\/)[^\s'"`$;&|<>()\\]+$/u.test(helper) ||
+    hasRelativeTraversalSegments(helper)
+  ) {
     return "unknown";
   }
-  const script = readRestrictedLocalFile(expandHomePath(helper, homeDir), {
+  const scriptPath = helper.startsWith("~/")
+    ? `${homeDir.replace(/\/+$/u, "")}/${helper.slice(2)}`
+    : helper;
+  const script = readRestrictedLocalFile(scriptPath, {
     requireStrictPermissions: false,
     rejectGroupWorldWritable: true,
     expectedUid,
   });
-  return script.ok && script.content.includes(`.config/bb/${CLAUDE_KEY_FILE_NAME}`)
-    ? "bound"
-    : "unknown";
+  return script.ok && isKeyFileReaderScript(script.content, homeDir) ? "bound" : "unknown";
 }
 
-function resolveClaudeConfigDir(options: LocalDiscoveryOptions, homeDir: string): string | null {
-  if (options.claudeConfigDir !== undefined) {
-    return path.isAbsolute(options.claudeConfigDir) ? options.claudeConfigDir : null;
+/**
+ * Claude Code's settings file: `$CLAUDE_CONFIG_DIR/settings.json` (taken as
+ * is: absolute, no `.`/`..` segments, never trimmed or normalized), else
+ * `<homeDir>/.claude/settings.json`. Null when the configured directory is
+ * not acceptable.
+ */
+function resolveClaudeSettingsPath(options: LocalDiscoveryOptions, homeDir: string): string | null {
+  let dir: string | undefined = options.claudeConfigDir;
+  if (dir === undefined && options.homeDir === undefined) {
+    const fromEnv = process.env.CLAUDE_CONFIG_DIR;
+    dir = fromEnv !== undefined && fromEnv.length > 0 ? fromEnv : undefined;
   }
-  if (options.homeDir === undefined) {
-    const fromEnv = nonEmptyString(process.env.CLAUDE_CONFIG_DIR);
-    if (fromEnv !== undefined) {
-      return path.isAbsolute(fromEnv) ? fromEnv : null;
-    }
+  if (dir === undefined) {
+    return path.join(homeDir, ".claude", "settings.json");
   }
-  return path.join(homeDir, ".claude");
+  if (!path.isAbsolute(dir) || hasRelativeTraversalSegments(dir)) {
+    return null;
+  }
+  return `${dir.replace(/\/+$/u, "")}/settings.json`;
 }
 
 /** Environment variable that holds the discovered Codex OmniRoute key. */
@@ -1186,17 +1272,18 @@ export function discoverLocalOmniRoute(
   // Claude Code may get its gateway from settings.json instead of the runtime env.
   let claudeSettings: ParsedClaudeSettings = { inlineKeys: [], invalid: false };
   let claudeSettingsInvalid = false;
-  const claudeConfigDir = resolveClaudeConfigDir(options, homeDir);
-  if (claudeConfigDir === null) {
+  const claudeSettingsPath = resolveClaudeSettingsPath(options, homeDir);
+  if (claudeSettingsPath === null) {
     claudeSettingsInvalid = true;
     warnings.push(
-      "Ignored CLAUDE_CONFIG_DIR: it must be an absolute path. The Claude Code gateway URL is not discovered from settings.json.",
+      "Ignored CLAUDE_CONFIG_DIR: it must be an absolute path without . or .. segments. The Claude Code gateway URL is not discovered from settings.json.",
     );
   } else {
-    const claudeSettingsFile = readRestrictedLocalFile(
-      path.join(claudeConfigDir, "settings.json"),
-      { requireStrictPermissions: false, rejectGroupWorldWritable: true, expectedUid },
-    );
+    const claudeSettingsFile = readRestrictedLocalFile(claudeSettingsPath, {
+      requireStrictPermissions: false,
+      rejectGroupWorldWritable: true,
+      expectedUid,
+    });
     if (claudeSettingsFile.ok) {
       claudeSettings = parseClaudeSettings(claudeSettingsFile.content);
       if (claudeSettings.invalid) {
@@ -1239,6 +1326,7 @@ export function discoverLocalOmniRoute(
         claude: { baseUrl: undefined, tainted: true, reason: "invalid" },
         antigravity: { baseUrl: undefined, tainted: true, reason: "invalid" },
       },
+      claudeKeyUrl: { baseUrl: undefined, tainted: true, reason: "invalid" },
       codexKey,
       claudeKey,
       antigravityKey,
@@ -1258,14 +1346,23 @@ export function discoverLocalOmniRoute(
     envVars.ANTHROPIC_BASE_URL,
     claudeSettingsUrl,
   ]);
+  const runtimeClaudeUrl = resolveCandidateUrls([
+    envVars.OMNIROUTE_BASE_URL,
+    envVars.ANTHROPIC_BASE_URL,
+  ]).baseUrl;
+  // The provider URL (for any Claude key: explicit settings, extra targets)
+  // comes from the runtime env only; settings.json takes part in the
+  // conflict check.
   const directClaude: CandidateUrlResolution = {
-    baseUrl:
-      claudeBinding === "bound" || nonEmptyString(claudeSettingsUrl) === undefined
-        ? directClaudeBase.baseUrl
-        : resolveCandidateUrls([envVars.OMNIROUTE_BASE_URL, envVars.ANTHROPIC_BASE_URL])
-            .baseUrl,
+    baseUrl: runtimeClaudeUrl,
     conflict: directClaudeBase.conflict,
     invalid: directClaudeBase.invalid || claudeSettingsInvalid,
+  };
+  // The discovered key's URL may also come from settings.json, which binds
+  // that URL to exactly this key.
+  const discoveredClaudeKeyUrl: CandidateUrlResolution = {
+    ...directClaude,
+    baseUrl: claudeBinding === "bound" ? directClaudeBase.baseUrl : runtimeClaudeUrl,
   };
   // A config.toml URL serves the discovered Codex key only when the active
   // provider declares that Codex sends exactly this key (`env_key`). Otherwise
@@ -1326,12 +1423,14 @@ export function discoverLocalOmniRoute(
       codex: codexKeyUnbound
         ? { baseUrl: undefined, tainted: true, reason: "conflict" }
         : finalizeProviderUrlState(directCodex, codexBlocked),
-      claude:
-        claudeBinding === "other_key"
-          ? { baseUrl: undefined, tainted: true, reason: "conflict" }
-          : finalizeProviderUrlState(directClaude),
+      claude: finalizeProviderUrlState(directClaude),
       antigravity: finalizeProviderUrlState(directAntigravity),
     },
+    // Claude Code sends another key: the discovered one is not used anywhere.
+    claudeKeyUrl:
+      claudeBinding === "other_key"
+        ? { baseUrl: undefined, tainted: true, reason: "conflict" }
+        : finalizeProviderUrlState(discoveredClaudeKeyUrl),
     codexKey,
     claudeKey,
     antigravityKey,
