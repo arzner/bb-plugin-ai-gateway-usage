@@ -1,0 +1,42 @@
+{
+  "provider": "claude",
+  "pools": [
+    {
+      "id": "pool-claude-shared",
+      "weight": 50,
+      "cap": {
+        "unit": "percent",
+        "value": 40
+      },
+      "accounts": [
+        {
+          "connectionId": "conn-claude-1",
+          "modelWindows": {
+            "windows": [
+              {
+                "label": "weekly sonnet (7d)",
+                "usedPercent": 18,
+                "resetAt": "${FUTURE_7D}"
+              }
+            ]
+          },
+          "dimensions": [
+            {
+              "window": "7d",
+              "unit": "percent",
+              "account": {
+                "resetAt": "${FUTURE_7D}"
+              },
+              "yourShare": {
+                "status": "active",
+                "fairShare": 50,
+                "consumed": 20,
+                "remaining": 20
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

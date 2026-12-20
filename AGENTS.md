@@ -55,7 +55,16 @@ built-in **Provider usage** card (`provider-usage.v1`). Read `README.md` and
 ```sh
 npm test && npm run typecheck && npm run build
 bb plugin publish --check
+npm run livecheck            # built plugin in the SDK's fake host, test gateway
+npm run livecheck:bb         # plugin installed into a throwaway bb, test gateway
 ```
+
+`livecheck:bb` starts bb on ports `39906`/`39907` (next to the i18n live check
+on `39886`/`39887`) with its own data directory and a fake `HOME`, so it never
+reads this machine's real gateway keys. It needs real loopback listeners: run
+it outside the command sandbox if it cannot bind. The real-gateway mode
+(`--gateway <url> --keys-file <0600 file>`) is for local runs with dedicated
+test keys only, never CI; see `README.md`.
 
 CI (`.github/workflows/ci.yml`) is the gate on every pull request.
 
@@ -63,5 +72,5 @@ CI (`.github/workflows/ci.yml`) is the gate on every pull request.
 
 The bb that runs this agent listens on port `38886`. Do not install, reload or
 configure the plugin there and do not point tools at it. Validate with unit
-tests, `bb plugin build`, or a throwaway bb instance on a separate port with
-its own data directory.
+tests, `bb plugin build`, or `npm run livecheck:bb` (a throwaway bb on its own
+ports and data directory).

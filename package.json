@@ -45,7 +45,8 @@
     "build": "bb plugin build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "livecheck": "node tools/livecheck.mjs"
+    "livecheck": "node tools/livecheck.mjs",
+    "livecheck:bb": "node tools/livecheck-bb.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"

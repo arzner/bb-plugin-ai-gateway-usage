@@ -1,0 +1,43 @@
+{
+  "apiKey": {
+    "id": "key-agy",
+    "name": "agy-livecheck"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 0.75,
+      "costUsd": 0.75
+    }
+  },
+  "limits": [],
+  "accountQuotas": [
+    {
+      "provider": "agy",
+      "connectionId": "conn-agy-1",
+      "label": "agy***@example.com",
+      "plan": "Ultra",
+      "quotas": {
+        "gemini_session": {
+          "usedPercentage": 15,
+          "remainingPercentage": 85,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "gemini_weekly": {
+          "usedPercentage": 28,
+          "remainingPercentage": 72,
+          "resetAt": "${FUTURE_7D}"
+        },
+        "claude_gpt_session": {
+          "usedPercentage": 52,
+          "remainingPercentage": 48,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "claude_gpt_weekly": {
+          "usedPercentage": 61,
+          "remainingPercentage": 39,
+          "resetAt": "${FUTURE_7D}"
+        }
+      }
+    }
+  ]
+}
