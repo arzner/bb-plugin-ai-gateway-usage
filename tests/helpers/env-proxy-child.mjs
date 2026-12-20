@@ -6,12 +6,15 @@
 //                   the guard proxy (must reach <port> directly)
 //   probe <port>    livecheck:bb's readiness probe, bbServesApp() (must reach
 //                   <port> directly)
+//   upstream <port> the test gateway in proxy mode with <port> as its real
+//                   gateway: a request through it (must reach <port> directly)
 //
 // Prints one JSON line with what happened.
 
 import { Agent, request } from "node:http";
 
 import { bbServesApp } from "../../tools/livecheck-env.mjs";
+import { startMockOmniRoute } from "../../tools/mock-omniroute.mjs";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.mjs";
 
 const [mode, rawPort] = process.argv.slice(2);
@@ -27,6 +30,23 @@ if (mode === "control") {
   }
 } else if (mode === "probe") {
   result.probe = await bbServesApp(`http://127.0.0.1:${port}`);
+} else if (mode === "upstream") {
+  const key = "sk-env-proxy-test-0001";
+  const gateway = await startMockOmniRoute({ upstream: `http://127.0.0.1:${port}`, secrets: [key] });
+  const agent = new Agent({ keepAlive: false });
+  result.upstream = await new Promise((resolve, reject) => {
+    const url = new URL(gateway.baseUrl);
+    const headers = { authorization: `Bearer ${key}` };
+    const req = request({ host: url.hostname, port: url.port, path: "/v1/me/status", headers, agent }, (answer) => {
+      answer.resume();
+      resolve(answer.statusCode);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  result.served = gateway.served.size;
+  agent.destroy();
+  await gateway.close();
 } else {
   result.preflight = await preflight(`http://127.0.0.1:${port}`);
   const proxy = await startGuardProxy(port);

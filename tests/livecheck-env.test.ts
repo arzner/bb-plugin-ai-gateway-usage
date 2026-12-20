@@ -3,19 +3,21 @@
 // variables before any network call, removes the other proxy variables from
 // what it passes on, and probes bb directly, without following redirects.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 // @ts-expect-error -- plain ESM tool module without type declarations
-import { bbServesApp, directGet, guardNetworkEnv, passThroughEnv } from "../tools/livecheck-env.mjs";
+import { bbServesApp, directGet, guardNetworkEnv, npmEnv, passThroughEnv, usesEnvProxyOption } from "../tools/livecheck-env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PROXY = /^(NODE_USE_ENV_PROXY|HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/iu;
+const PROXY = /^(NODE_USE_ENV_PROXY|NODE_OPTIONS|HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/iu;
 const REMOTE = /^(SELENIUM_REMOTE_|PW_TEST_CONNECT_|PLAYWRIGHT_)/u;
 
 /** A local server; `hits` counts its connections. */
@@ -46,7 +48,7 @@ function baselineEnv(): Record<string, string> {
   return env;
 }
 
-function runNode(args: string[], env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runNode(args: string[], env: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const child = spawn(process.execPath, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
@@ -60,6 +62,15 @@ describe("guardNetworkEnv", () => {
     const env: Record<string, string> = { http_proxy: "x", HTTPS_PROXY: "y", All_Proxy: "z", no_proxy: "w", PATH: "/usr/bin" };
     expect(guardNetworkEnv(env)).toEqual({ refused: null, removed: ["All_Proxy", "HTTPS_PROXY", "http_proxy", "no_proxy"] });
     expect(env).toEqual({ PATH: "/usr/bin" });
+  });
+
+  it("refuses the --use-env-proxy option on the command line and in NODE_OPTIONS", () => {
+    expect(usesEnvProxyOption(["--use-env-proxy"], undefined)).toBe(true);
+    expect(usesEnvProxyOption([], "--max-old-space-size=4096 --use-env-proxy")).toBe(true);
+    expect(usesEnvProxyOption(["--no-warnings"], "--max-old-space-size=4096")).toBe(false);
+    expect(guardNetworkEnv({ PATH: "/usr/bin" }, ["--use-env-proxy"]).refused).toMatch(/--use-env-proxy/u);
+    expect(guardNetworkEnv({ NODE_OPTIONS: "--use-env-proxy" }, []).refused).toMatch(/--use-env-proxy/u);
+    expect(guardNetworkEnv({ NODE_OPTIONS: "--no-warnings" }, []).refused).toBeNull();
   });
 
   it("refuses NODE_USE_ENV_PROXY and remote-browser variables", () => {
@@ -83,6 +94,46 @@ describe("passThroughEnv", () => {
         NO_PROXY: "localhost",
       }),
     ).toEqual({ PATH: "/usr/bin", LANG: "C.UTF-8" });
+  });
+});
+
+describe("npmEnv", () => {
+  it("passes no npm_config_* or proxy of this machine and gives npm its own HOME and cache", () => {
+    const env = npmEnv(
+      { PATH: "/usr/bin", HOME: "/home/someone", npm_config_proxy: "http://proxy", npm_config_https_proxy: "http://proxy", npm_config_registry: "http://registry", HTTPS_PROXY: "http://proxy" },
+      "/cache/x",
+      "/home/someone",
+    );
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/cache/x/npm-home",
+      npm_config_cache: "/cache/x/npm-cache",
+      npm_config_update_notifier: "false",
+      npm_config_fund: "false",
+      npm_config_audit: "false",
+    });
+  });
+
+  it("keeps npm away from a proxy in the environment and in the real ~/.npmrc", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "livecheck-npm-env-"));
+    try {
+      const realHome = path.join(dir, "real-home");
+      mkdirSync(realHome);
+      writeFileSync(path.join(realHome, ".npmrc"), "proxy=http://127.0.0.1:9/\nhttps-proxy=http://127.0.0.1:9/\n");
+      const source = { ...baselineEnv(), HOME: realHome, npm_config_proxy: "http://127.0.0.1:9/", npm_config_https_proxy: "http://127.0.0.1:9/" };
+      const get = (env: Record<string, string>, name: string) =>
+        spawnSync("npm", ["config", "get", name], { env, cwd: dir, encoding: "utf8" }).stdout.trim();
+      // The control: npm with this environment as is would use the proxy.
+      expect(get(source, "proxy")).toBe("http://127.0.0.1:9/");
+      const cache = path.join(dir, "cache");
+      const env = npmEnv(source, cache, realHome);
+      mkdirSync(env.HOME!, { recursive: true });
+      expect(get(env, "proxy")).toBe("null");
+      expect(get(env, "https-proxy")).toBe("null");
+      expect(get(env, "cache")).toBe(path.join(cache, "npm-cache"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -149,11 +200,42 @@ describe("the readiness probe", () => {
   });
 });
 
+describe("the test gateway's real-gateway mode", () => {
+  it("reaches the real gateway directly, never through Node's env proxy", async () => {
+    const proxy = await server((_req, res) => {
+      res.writeHead(502);
+      res.end("env proxy");
+    });
+    const paths: string[] = [];
+    const upstream = await server((req, res) => {
+      paths.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    try {
+      const run = await runNode([path.join(ROOT, "tests", "helpers", "env-proxy-child.mjs"), "upstream", String(upstream.port)], {
+        ...baselineEnv(),
+        NODE_USE_ENV_PROXY: "1",
+        HTTP_PROXY: `http://127.0.0.1:${proxy.port}`,
+        http_proxy: `http://127.0.0.1:${proxy.port}`,
+      });
+      expect(run.code).toBe(0);
+      expect(JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "{}")).toEqual({ upstream: 200, served: 1 });
+      expect(paths).toEqual(["/v1/me/status"]);
+      expect(proxy.hits()).toBe(0);
+    } finally {
+      await upstream.close();
+      await proxy.close();
+    }
+  });
+});
+
 describe("livecheck:bb", () => {
   it.each([
     ["NODE_USE_ENV_PROXY", "1"],
     ["SELENIUM_REMOTE_URL", "http://127.0.0.1:1/wd/hub"],
     ["PW_TEST_CONNECT_WS_ENDPOINT", "ws://127.0.0.1:1/"],
+    ["NODE_OPTIONS", "--use-env-proxy"],
   ])("refuses to run with %s set, before any network call", async (name, value) => {
     const proxy = await server((_req, res) => res.end("env proxy"));
     try {
@@ -163,7 +245,22 @@ describe("livecheck:bb", () => {
         { ...baselineEnv(), [name]: value, HTTP_PROXY: `http://127.0.0.1:${proxy.port}` },
       );
       expect(run.code).toBe(1);
-      expect(run.stderr).toContain(`refusing to run with ${name} set`);
+      expect(run.stderr).toContain(`refusing to run with ${name === "NODE_OPTIONS" ? value : name} set`);
+      expect(proxy.hits()).toBe(0);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it("refuses to run with node --use-env-proxy, before any network call", async () => {
+    const proxy = await server((_req, res) => res.end("env proxy"));
+    try {
+      const run = await runNode(
+        ["--use-env-proxy", path.join(ROOT, "tools", "livecheck-bb.mjs"), "--port", "39970", "--bb-app", path.join(ROOT, "no-such-bb-app")],
+        { ...baselineEnv(), HTTP_PROXY: `http://127.0.0.1:${proxy.port}` },
+      );
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("refusing to run with --use-env-proxy set");
       expect(proxy.hits()).toBe(0);
     } finally {
       await proxy.close();

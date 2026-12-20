@@ -32,13 +32,20 @@ export function proxyVariables(env) {
     .sort();
 }
 
+/** True when Node's `--use-env-proxy` option is in `execArgv` or in `NODE_OPTIONS`. */
+export function usesEnvProxyOption(execArgv, nodeOptions) {
+  const option = (arg) => arg === "--use-env-proxy" || arg.startsWith("--use-env-proxy=");
+  return execArgv.some(option) || (nodeOptions ?? "").split(/\s+/u).some(option);
+}
+
 /**
  * Run first, before any network call: refuses (returns an error message for)
- * remote-browser variables and NODE_USE_ENV_PROXY, which takes effect when
+ * remote-browser variables, NODE_USE_ENV_PROXY and the `--use-env-proxy`
+ * option (on the command line or in NODE_OPTIONS), which take effect when
  * Node starts and cannot be undone, and removes the other proxy variables
  * from `env` (process.env by default). Returns { refused, removed }.
  */
-export function guardNetworkEnv(env = process.env) {
+export function guardNetworkEnv(env = process.env, execArgv = process.execArgv) {
   const remote = remoteBrowserVariables(env);
   for (const name of remote) delete env[name];
   if (remote.length > 0) {
@@ -46,6 +53,9 @@ export function guardNetworkEnv(env = process.env) {
   }
   if (env.NODE_USE_ENV_PROXY !== undefined) {
     return { refused: "refusing to run with NODE_USE_ENV_PROXY set: Node would send its requests through a proxy", removed: [] };
+  }
+  if (usesEnvProxyOption(execArgv, env.NODE_OPTIONS)) {
+    return { refused: "refusing to run with --use-env-proxy set: Node would send its requests through a proxy", removed: [] };
   }
   const removed = proxyVariables(env);
   for (const name of removed) delete env[name];
@@ -81,6 +91,22 @@ export function allowListed(source, realHome = homedir()) {
       .join(delimiter);
   }
   return env;
+}
+
+/**
+ * The environment of npm when the live check installs bb-app: the
+ * allow-listed variables only (no npm_config_* of this machine, such as a
+ * proxy), its own HOME (so no real ~/.npmrc) and npm cache under `cache`.
+ */
+export function npmEnv(source, cache, realHome = homedir()) {
+  return {
+    ...allowListed(source, realHome),
+    HOME: join(cache, "npm-home"),
+    npm_config_cache: join(cache, "npm-cache"),
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+  };
 }
 
 /**

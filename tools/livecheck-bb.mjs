@@ -76,11 +76,11 @@ import {
   verifyKeyFileTarget,
 } from "./livecheck-scenarios.mjs";
 import { keepOrStop, KEPT_MARKER, keptNonce, keptProjectName } from "./kept-bb.mjs";
-import { allowListed, bbServesApp, guardNetworkEnv, passThroughEnv } from "./livecheck-env.mjs";
+import { allowListed, bbServesApp, guardNetworkEnv, npmEnv, passThroughEnv } from "./livecheck-env.mjs";
 import { startMockOmniRoute } from "./mock-omniroute.mjs";
 
-// Before any network call: NODE_USE_ENV_PROXY (it takes effect when Node
-// starts and would route global fetch() through HTTP_PROXY) and
+// Before any network call: NODE_USE_ENV_PROXY and --use-env-proxy (they take
+// effect when Node starts and would route global fetch() through HTTP_PROXY) and
 // remote-browser variables are refused; HTTP(S)_PROXY, ALL_PROXY and
 // NO_PROXY (any case) are removed, so neither this process nor the bb, CLI,
 // npm, or git it starts uses a proxy.
@@ -169,25 +169,34 @@ function defaultBbVersion() {
 }
 const bbVersion = values["bb-version"] ?? defaultBbVersion();
 
+/**
+ * The unpacked bb-app of `version`: --bb-app, the global install when it
+ * matches, or a private cache. npm runs with npmEnv() (allow-listed
+ * variables, no npm_config_* or proxy of this machine, its own HOME and npm
+ * cache) in the cache directory, so no real or project .npmrc applies.
+ */
 function findBbApp(version) {
   if (values["bb-app"]) return resolve(values["bb-app"]);
+  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "bb-plugin-ai-gateway-usage");
+  const env = npmEnv(process.env, cache);
+  mkdirSync(env.HOME, { recursive: true, mode: 0o700 });
   try {
-    const global = join(execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(), "bb-app");
+    const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8", env, cwd: cache });
+    const global = join(root.trim(), "bb-app");
     if (JSON.parse(readFileSync(join(global, "package.json"), "utf8")).version === version) {
       return global;
     }
   } catch {}
-  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "bb-plugin-ai-gateway-usage");
   const dir = join(cache, `bb-app-${version}`);
   const pkg = join(dir, "node_modules", "bb-app");
   if (!existsSync(join(pkg, "package.json"))) {
     log(`installing bb-app@${version} into ${dir}`);
     mkdirSync(dir, { recursive: true });
-    execFileSync(
-      "npm",
-      ["install", "--prefix", dir, `bb-app@${version}`, "--no-audit", "--no-fund", "--loglevel=error"],
-      { stdio: "inherit" },
-    );
+    execFileSync("npm", ["install", "--prefix", dir, `bb-app@${version}`, "--loglevel=error"], {
+      stdio: "inherit",
+      env,
+      cwd: dir,
+    });
   }
   return pkg;
 }
