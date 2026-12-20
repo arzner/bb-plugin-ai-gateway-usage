@@ -92,9 +92,22 @@ bb plugin types --check
 bb plugin build
 bb plugin publish --check
 npm run livecheck
+npm run livecheck:bb
 ```
 
-`npm run livecheck` launches a local mock OmniRoute server on an ephemeral loopback port, loads the built `dist/server.js` artifact inside `@get-bb/plugin-sdk/testing`, and verifies all three providers (`codex`, `claude-code`, `acp-antigravity`) and secret non-leakage without touching any live BB instance.
+Three levels of checks:
+
+| Level | Command | What it proves | Where |
+|---|---|---|---|
+| Unit tests | `npm test` | parsing, security rules, window mapping | everywhere, CI |
+| Live check, test gateway | `npm run livecheck`, `npm run livecheck:bb` | the built plugin against a loopback test gateway: first in the SDK's fake host, then installed into a throwaway bb and read through bb's own `provider-usage.v1` RPC | locally and in CI |
+| Live check, real gateway | `npm run livecheck:bb -- --gateway <url> --keys-file <file>` | the same against a real OmniRoute | locally, by hand, before releases |
+
+The test gateway (`tools/mock-omniroute.mjs`) serves fixtures from `tests/fixtures/omniroute/`: Codex, Claude Code, and Antigravity windows, plus 401, 500, non-JSON, and out-of-range responses that must never show as `0%` (with an in-range twin of the out-of-range payload that must succeed).
+
+`livecheck:bb` starts bb (by default the version named in the newest `CHANGELOG.md` entry) on ports `39906`/`39907` with a temporary data directory and a fake `HOME` (provider variables such as `CODEX_HOME` and `OPENAI_*` are not passed through), installs the plugin from the checkout, and reads every resource with `bb plugin rpc call`. Codex and Antigravity keys come from secret settings, the Claude Code key only from the fake `HOME`'s standard discovery files, and the error scenarios from `0600` key files. It checks that no key appears in RPC output, plugin settings, plugin logs, or any log under bb's data directory, and deletes the fake `HOME` on every exit path, including signals. It refuses ports `38886`/`38887` (the bb you work in). Options: `--port`, `--bb-version`, `--bb-app`, `--keep` (test gateway only).
+
+For the real-gateway mode, create dedicated key-scoped test keys in OmniRoute (`self:usage`, optionally `self:account-quota`, a minimal budget, nothing else) and put them in a `0600` dotenv file outside the repository: `OMNIROUTE_API_KEY` (Codex), `OMNIROUTE_CLAUDE_KEY` (Claude Code), `GEMINI_API_KEY` (Antigravity), any subset. The keys file is read like the plugin reads key files (no symlinks, private path, checked on the open descriptor), and the keys go into the fake `HOME`'s discovery files, never onto a command line. Every key must read usage successfully, or the run fails. The keys file takes bare `NAME=value` lines only, so the checked key is exactly the key sent. The plugin talks to the gateway through a local proxy that forwards only `/v1/me/status` and `/v1/me/quota/<provider>`, only with keys from the file, and never follows redirects; `--gateway` may not use a port of a bb on this machine. A key found anywhere in the output (also reformatted, for example in a plan label) fails the run without printing it.
 
 ## Roadmap
 

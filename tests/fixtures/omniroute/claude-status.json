@@ -1,0 +1,33 @@
+{
+  "apiKey": {
+    "id": "key-claude",
+    "name": "claude-livecheck"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 1.42,
+      "costUsd": 1.42
+    }
+  },
+  "limits": [],
+  "accountQuotas": [
+    {
+      "provider": "claude",
+      "connectionId": "conn-claude-1",
+      "label": "claude***@example.com",
+      "plan": "default_claude_max_5x",
+      "quotas": {
+        "session (5h)": {
+          "usedPercentage": 24,
+          "remainingPercentage": 76,
+          "resetAt": "${FUTURE_5H}"
+        },
+        "weekly (7d)": {
+          "usedPercentage": 41,
+          "remainingPercentage": 59,
+          "resetAt": "${FUTURE_7D}"
+        }
+      }
+    }
+  ]
+}

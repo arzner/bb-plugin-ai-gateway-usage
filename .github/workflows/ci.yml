@@ -27,6 +27,8 @@ jobs:
           bb plugin types --check
           bb plugin publish --check
           npm run livecheck
+      - name: Live check on a throwaway bb with the test gateway
+        run: npm run livecheck:bb
 
   # Tags every new package.json version that reaches main and publishes a
   # GitHub release; the bb marketplace lists the plugin from these vX.Y.Z tags.

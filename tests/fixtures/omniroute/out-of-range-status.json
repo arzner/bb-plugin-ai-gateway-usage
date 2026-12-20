@@ -1,0 +1,20 @@
+{
+  "apiKey": {
+    "id": "key-broken",
+    "name": "broken-livecheck"
+  },
+  "limits": [],
+  "accountQuotas": [
+    {
+      "provider": "agy",
+      "connectionId": "conn-broken",
+      "plan": "Ultra",
+      "quotas": {
+        "gemini_session": {
+          "remainingPercentage": 120,
+          "resetAt": "${FUTURE_5H}"
+        }
+      }
+    }
+  ]
+}

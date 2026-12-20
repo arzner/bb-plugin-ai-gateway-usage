@@ -1,0 +1,44 @@
+{
+  "apiKey": {
+    "id": "key-codex",
+    "name": "codex-livecheck"
+  },
+  "usage": {
+    "weekly": {
+      "listPriceUsd": 0.26,
+      "costUsd": 0.26
+    }
+  },
+  "limits": [
+    {
+      "source": "budget",
+      "metric": "usd",
+      "window": "daily",
+      "limit": 10,
+      "used": 0.26,
+      "utilization": 0.026,
+      "exceeded": false,
+      "resetAt": "${FUTURE_5H}"
+    }
+  ],
+  "accountQuotas": [
+    {
+      "provider": "codex",
+      "connectionId": "conn-codex-1",
+      "label": "codex***@example.com",
+      "plan": "prolite",
+      "quotas": {
+        "weekly": {
+          "usedPercentage": 32,
+          "remainingPercentage": 68,
+          "resetAt": "${FUTURE_7D}"
+        },
+        "code_review": {
+          "usedPercentage": 10,
+          "remainingPercentage": 90,
+          "resetAt": "${PAST}"
+        }
+      }
+    }
+  ]
+}
