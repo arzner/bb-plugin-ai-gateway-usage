@@ -17,6 +17,9 @@ import { describe, expect, it } from "vitest";
 import { bbServesApp, directGet, guardNetworkEnv, npmConfigFiles, npmEnv, passThroughEnv, usesEnvProxyOption } from "../tools/livecheck-env.mjs";
 // @ts-expect-error -- plain ESM tool module without type declarations
 import { directUpstreamGet } from "../tools/mock-omniroute.mjs";
+import { ON_WINDOWS } from "./helpers/platform.js";
+
+const itPosix = it.skipIf(ON_WINDOWS);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROXY = /^(NODE_USE_ENV_PROXY|NODE_OPTIONS|HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/iu;
@@ -108,17 +111,17 @@ describe("npmEnv", () => {
     );
     expect(env).toEqual({
       PATH: "/usr/bin",
-      HOME: "/cache/x/npm-home",
-      npm_config_cache: "/cache/x/npm-cache",
-      npm_config_userconfig: "/cache/x/npm-home/.npmrc",
-      npm_config_globalconfig: "/cache/x/npm-globalconfig",
+      HOME: path.join("/cache/x", "npm-home"),
+      npm_config_cache: path.join("/cache/x", "npm-cache"),
+      npm_config_userconfig: path.join("/cache/x", "npm-home", ".npmrc"),
+      npm_config_globalconfig: path.join("/cache/x", "npm-globalconfig"),
       npm_config_update_notifier: "false",
       npm_config_fund: "false",
       npm_config_audit: "false",
     });
   });
 
-  it("keeps npm away from a proxy in the environment, the real ~/.npmrc and the global npmrc", () => {
+  itPosix("keeps npm away from a proxy in the environment, the real ~/.npmrc and the global npmrc", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "livecheck-npm-env-"));
     try {
       const realHome = path.join(dir, "real-home");

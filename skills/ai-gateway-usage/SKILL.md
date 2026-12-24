@@ -53,8 +53,9 @@ Explicit settings override auto-discovered local files. Auto-discovered keys sta
 
 ## Troubleshooting
 
-- **Plugin status is `needs-configuration`**: No targets were configured or discovered, or keys were found without a valid `omnirouteBaseUrl`. Configure `omnirouteBaseUrl` and at least one virtual key, or check file permissions on local runtime files.
+- **Plugin status is `needs-configuration`**: No targets were configured or discovered, or keys were found without a valid `omnirouteBaseUrl`. Configure `omnirouteBaseUrl` and at least one virtual key, or (Linux and macOS) check file permissions on local runtime files.
 - **Local key file ignored**: Auto-discovery and `extraTargetsJson` `keyFile` require regular files owned by the BB server's UID with mode `0600` or `0400` (`chmod 600 <file>`) and reject symlinks anywhere in the file or parent path. Check `bb plugin logs ai-gateway-usage` for warnings.
+- **bb server on Windows**: Local key files are never read there (file permissions cannot be verified), so auto-discovery is skipped with one log message and `keyFile` targets are skipped. Do not suggest `chmod`; set `omnirouteBaseUrl` and the secret key settings, and use `keySetting` in `extraTargetsJson`. A Linux or macOS server with a Windows machine attached, and WSL2, are not affected.
 - **`unauthenticated` in Provider usage card**: OmniRoute returned HTTP `401`. Verify the virtual key is active and not revoked.
 - **`Virtual key lacks the self:usage scope`**: OmniRoute returned HTTP `403`. Add `self:usage` to the virtual key in OmniRoute.
 - **`Grant self:account-quota ...` error**: The key reached `/v1/me/status` (`self:usage` works), but `accountQuotas` was omitted and no per-key budgets exist. Add `self:account-quota` to the key or configure a key budget in OmniRoute.

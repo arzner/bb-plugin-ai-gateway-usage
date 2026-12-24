@@ -18,6 +18,9 @@ import {
   resolveGatewayConfig,
   type PluginSettingsSnapshot,
 } from "../src/config.js";
+import { ON_WINDOWS } from "./helpers/platform.js";
+
+const itPosix = it.skipIf(ON_WINDOWS);
 
 const tempDirs: string[] = [];
 
@@ -76,7 +79,7 @@ describe("normalizeGatewayBaseUrl", () => {
 });
 
 describe("readRestrictedLocalFile", () => {
-  it("reads a regular 0600 or 0400 file owned by the current UID", () => {
+  itPosix("reads a regular 0600 or 0400 file owned by the current UID", () => {
     const dir = makeTempDir();
     const file600 = path.join(dir, "secret.key");
     fs.writeFileSync(file600, "sk-test-600\n", { mode: 0o600 });
@@ -93,7 +96,7 @@ describe("readRestrictedLocalFile", () => {
     expect(res400).toEqual({ ok: true, content: "sk-test-400\n", mode: 0o400 });
   });
 
-  it("rejects files permissive beyond 0600 (e.g. 0644, 0640, 0604)", () => {
+  itPosix("rejects files permissive beyond 0600 (e.g. 0644, 0640, 0604)", () => {
     const dir = makeTempDir();
     for (const mode of [0o644, 0o640, 0o604]) {
       const file = path.join(dir, `key-${mode.toString(8)}.key`);
@@ -108,7 +111,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects direct file symlinks", () => {
+  itPosix("rejects direct file symlinks", () => {
     const dir = makeTempDir();
     const target = path.join(dir, "real.key");
     const link = path.join(dir, "link.key");
@@ -123,7 +126,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects symlinks in parent path segments", () => {
+  itPosix("rejects symlinks in parent path segments", () => {
     const dir = makeTempDir();
     const realSubdir = path.join(dir, "real-sub");
     fs.mkdirSync(realSubdir, { mode: 0o700 });
@@ -143,7 +146,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects files whose UID does not match expectedUid", () => {
+  itPosix("rejects files whose UID does not match expectedUid", () => {
     const dir = makeTempDir();
     const file = path.join(dir, "secret.key");
     fs.writeFileSync(file, "sk-uid\n");
@@ -160,7 +163,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("returns missing for absent files and not_regular_file for directories", () => {
+  itPosix("returns missing for absent files and not_regular_file for directories", () => {
     const dir = makeTempDir();
     const missing = readRestrictedLocalFile(path.join(dir, "absent.key"));
     expect(missing.ok).toBe(false);
@@ -177,7 +180,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects raw paths containing relative traversal segments (. or ..)", () => {
+  itPosix("rejects raw paths containing relative traversal segments (. or ..)", () => {
     const dir = makeTempDir();
     const sub = path.join(dir, "sub");
     fs.mkdirSync(sub, { mode: 0o700 });
@@ -205,7 +208,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("detects dev/ino TOCTOU swaps between pre-open lstat and post-open fstat", () => {
+  itPosix("detects dev/ino TOCTOU swaps between pre-open lstat and post-open fstat", () => {
     const dir = makeTempDir();
     const file = path.join(dir, "secret.key");
     fs.writeFileSync(file, "sk-toctou\n");
@@ -232,7 +235,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects files inside world-writable ancestor directories without sticky bit", () => {
+  itPosix("rejects files inside world-writable ancestor directories without sticky bit", () => {
     const dir = makeTempDir();
     const openSub = path.join(dir, "world-writable");
     fs.mkdirSync(openSub);
@@ -250,7 +253,7 @@ describe("readRestrictedLocalFile", () => {
     }
   });
 
-  it("rejects group-writable parent directories (0775) and world-writable sticky immediate parent for secret files", () => {
+  itPosix("rejects group-writable parent directories (0775) and world-writable sticky immediate parent for secret files", () => {
     const dir = makeTempDir("parent-perms-");
 
     // Group-writable parent directory (0775) must be rejected
@@ -332,7 +335,7 @@ base_url = "https://active-omniroute.example.com/v1"
     );
   });
 
-  it("rejects group- or world-writable files when rejectGroupWorldWritable is enabled", () => {
+  itPosix("rejects group- or world-writable files when rejectGroupWorldWritable is enabled", () => {
     const dir = makeTempDir();
     for (const mode of [0o664, 0o646, 0o666]) {
       const file = path.join(dir, `config-${mode.toString(8)}.toml`);
@@ -394,7 +397,7 @@ base_url = "https://gateway.example.com/v1" # gateway endpoint
     expect(parseCodexConfigBaseUrl(toml)).toBe("https://gateway.example.com");
   });
 
-  it("discovers keys and base URL from restricted files under homeDir and falls back to ~/.codex/config.toml", () => {
+  itPosix("discovers keys and base URL from restricted files under homeDir and falls back to ~/.codex/config.toml", () => {
     const homeDir = makeTempDir("fake-home-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -446,7 +449,7 @@ base_url = "https://gateway.example.com/v1" # gateway endpoint
     expect(discovered.warnings).toEqual([]);
   });
 
-  it("ignores permissive 0644 key files during local discovery and records a warning", () => {
+  itPosix("ignores permissive 0644 key files during local discovery and records a warning", () => {
     const homeDir = makeTempDir("fake-home-warn-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -461,7 +464,7 @@ base_url = "https://gateway.example.com/v1" # gateway endpoint
     expect(discovered.warnings[0]).toContain("0600");
   });
 
-  it("rejects group- or world-writable ~/.codex/config.toml during discovery", () => {
+  itPosix("rejects group- or world-writable ~/.codex/config.toml during discovery", () => {
     for (const badMode of [0o664, 0o646]) {
       const homeDir = makeTempDir(`fake-home-toml-${badMode.toString(8)}-`);
       const codexDir = path.join(homeDir, ".codex");
@@ -498,7 +501,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     };
   }
 
-  it("lets explicit settings override auto-discovered values on the same origin", () => {
+  itPosix("lets explicit settings override auto-discovered values on the same origin", () => {
     const homeDir = makeTempDir("fake-home-same-origin-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -540,7 +543,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     expect(agy?.apiKey).toBe("sk-discovered-agy");
   });
 
-  it("refuses to send auto-discovered keys to a different explicit omnirouteBaseUrl origin", () => {
+  itPosix("refuses to send auto-discovered keys to a different explicit omnirouteBaseUrl origin", () => {
     const homeDir = makeTempDir("fake-home-cross-origin-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -585,7 +588,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(true);
   });
 
-  it("pairs auto-discovered keys with explicit omnirouteBaseUrl when no local base URL was discovered", () => {
+  itPosix("pairs auto-discovered keys with explicit omnirouteBaseUrl when no local base URL was discovered", () => {
     const homeDir = makeTempDir("fake-home-no-discovered-url-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -608,7 +611,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     expect(resolved.targets[0]?.apiKey).toBe("sk-discovered-claude");
   });
 
-  it("supports extraTargetsJson with keySetting and 0600 keyFile, rejecting permissive keyFiles", () => {
+  itPosix("supports extraTargetsJson with keySetting and 0600 keyFile, rejecting permissive keyFiles", () => {
     const dir = makeTempDir("extra-targets-");
     const safeKeyFile = path.join(dir, "safe.key");
     fs.writeFileSync(safeKeyFile, "sk-from-file\n");
@@ -745,7 +748,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(false);
   });
 
-  it("resolves per-provider discovered URLs without cross-gateway key leakage and skips unattributed keys on multi-URL hosts", () => {
+  itPosix("resolves per-provider discovered URLs without cross-gateway key leakage and skips unattributed keys on multi-URL hosts", () => {
     const homeDir = makeTempDir("fake-home-multi-gw-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -864,7 +867,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(true);
   });
 
-  it("skips unattributed discovered keys when host URLs are ambiguous or direct provider URLs conflict", () => {
+  itPosix("skips unattributed discovered keys when host URLs are ambiguous or direct provider URLs conflict", () => {
     const homeDir = makeTempDir("fake-home-ambiguous-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -929,7 +932,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(false);
   });
 
-  it("disables all auto-discovered keys when omniroute-runtime.env exists with bad permissions (0644)", () => {
+  itPosix("disables all auto-discovered keys when omniroute-runtime.env exists with bad permissions (0644)", () => {
     const homeDir = makeTempDir("fake-home-env-rejected-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -1073,8 +1076,9 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     expect(parseCodexConfigBaseUrlDetailed("base_url = 123\n").invalid).toBe(
       true,
     );
+  });
 
-    // Fail closed on syntax error in config.toml blocking Codex fallback to Gemini URL
+  itPosix("keeps the Codex key off the Gemini URL when config.toml is invalid or selects a provider without base_url", () => {
     const homeDir = makeTempDir("fake-home-bad-toml-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -1153,8 +1157,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     expect(cleanEnv.OMNIROUTE_API_KEY).toBe("sk-safe");
   });
 
-  it("fails closed on malformed .env lines in omniroute-runtime.env and extraTargetsJson keyFile", () => {
-    // Unit-level parseDotenvDetailed checks
+  it("parseDotenvDetailed rejects malformed lines", () => {
     expect(parseDotenvDetailed("ANTHROPIC_BASE_URL https://a.example.com").ok).toBe(
       false,
     );
@@ -1169,8 +1172,10 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     );
     expect(parseDotenvDetailed("__proto__=polluted").ok).toBe(false);
     expect(parseDotenvDetailed('export KEY_OK="value" # valid comment').ok).toBe(true);
+  });
 
-    // End-to-end discovery: malformed 0600 omniroute-runtime.env must block omniroute-claude.key
+  itPosix("fails closed on malformed .env lines in omniroute-runtime.env and extraTargetsJson keyFile", () => {
+    // Malformed 0600 omniroute-runtime.env must block omniroute-claude.key
     // from falling back to ~/.codex/config.toml's URL
     const homeDir = makeTempDir("fake-home-bad-env-");
     const bbDir = path.join(homeDir, ".config", "bb");
@@ -1329,7 +1334,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(true);
   });
 
-  it("does not route explicit omnirouteCodexKey to GOOGLE_GEMINI_BASE_URL when omnirouteBaseUrl is blank and Codex config is tainted", () => {
+  itPosix("does not route explicit omnirouteCodexKey to GOOGLE_GEMINI_BASE_URL when omnirouteBaseUrl is blank and Codex config is tainted", () => {
     const homeDir = makeTempDir("fake-home-explicit-tainted-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -1433,7 +1438,7 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     ).toBe(true);
   });
 
-  it("rejects invalid UTF-8 in local files/TOML and parses 64-bit TOML integers losslessly as bigint", () => {
+  itPosix("rejects invalid UTF-8 in local files", () => {
     const homeDir = makeTempDir("fake-home-utf8-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -1493,9 +1498,14 @@ describe("configuration resolution & extraTargetsJson validation", () => {
     );
     const resolvedInvalidEnv = resolveGatewayConfig(baseSettings(), { homeDir });
     expect(resolvedInvalidEnv.targets).toEqual([]);
+  });
 
-    // parseToml rejects invalid UTF-8 Uint8Array and lone UTF-16 surrogates
-    expect(parseToml(new Uint8Array(invalidUtf8Toml)).ok).toBe(false);
+  it("parseToml rejects invalid UTF-8 and lone surrogates and parses 64-bit integers losslessly as bigint", () => {
+    const invalidUtf8 = Uint8Array.from([
+      0x23, 0x20, 0xff, 0xfe, 0x0a,
+      ...Buffer.from('base_url = "https://bad.example.com/v1"\n', "utf8"),
+    ]);
+    expect(parseToml(invalidUtf8).ok).toBe(false);
     expect(parseToml(`# lone high surrogate \uD800\nkey = "ok"\n`).ok).toBe(
       false,
     );
@@ -1549,7 +1559,7 @@ describe("byte order mark handling", () => {
     expect(doubleBytes.ok).toBe(false);
   });
 
-  it("readRestrictedLocalFile keeps the BOM so parsers strip it exactly once", () => {
+  itPosix("readRestrictedLocalFile keeps the BOM so parsers strip it exactly once", () => {
     const dir = makeTempDir();
     const single = path.join(dir, "single.toml");
     const double = path.join(dir, "double.toml");
@@ -1593,7 +1603,7 @@ describe("final review: key-to-gateway binding and key file modes", () => {
     };
   }
 
-  it("never gives the Claude key the Gemini URL when only GOOGLE_GEMINI_BASE_URL is set", () => {
+  itPosix("never gives the Claude key the Gemini URL when only GOOGLE_GEMINI_BASE_URL is set", () => {
     const homeDir = makeTempDir("fake-home-claude-gemini-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -1709,7 +1719,7 @@ describe("final review: key-to-gateway binding and key file modes", () => {
     expect(conflicting.targets).toEqual([]);
   });
 
-  it("accepts only 0600 or 0400 key files", () => {
+  itPosix("accepts only 0600 or 0400 key files", () => {
     const dir = makeTempDir();
     for (const mode of [0o700, 0o500, 0o200, 0o640]) {
       const file = path.join(dir, `key-${mode.toString(8)}`);
@@ -1767,7 +1777,7 @@ describe("final review round 2: Codex profiles, key files, one origin per key", 
     'env_key = "OTHER_GATEWAY_KEY"',
   ];
 
-  it("follows the active Codex profile and its env_key", () => {
+  itPosix("follows the active Codex profile and its env_key", () => {
     const viaProfile = makeHome(
       "fake-home-profile-",
       [
@@ -1807,7 +1817,7 @@ describe("final review round 2: Codex profiles, key files, one origin per key", 
     ).toBe(true);
   });
 
-  it("never sends a key read from a keyFile to a second gateway origin", () => {
+  itPosix("never sends a key read from a keyFile to a second gateway origin", () => {
     const homeDir = makeTempDir("fake-home-keyfile-origin-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -1845,7 +1855,7 @@ describe("final review round 2: Codex profiles, key files, one origin per key", 
     expect(resolved.warnings.join("\n")).not.toContain("sk-claude");
   });
 
-  it("requires keyEnvVar for key files with NAME=value lines", () => {
+  itPosix("requires keyEnvVar for key files with NAME=value lines", () => {
     const dir = makeTempDir("fake-keyfiles-");
     const envLike = path.join(dir, "multi.env");
     fs.writeFileSync(envLike, "OTHER_SERVICE_TOKEN=sk-other\nOMNIROUTE_KEY=sk-omni\n", {
@@ -1900,7 +1910,7 @@ describe("final review round 3: discovered key bindings", () => {
     };
   }
 
-  it("never gives the Codex key a URL when the active provider uses another env_key, even if the URLs match", () => {
+  itPosix("never gives the Codex key a URL when the active provider uses another env_key, even if the URLs match", () => {
     const homeDir = makeTempDir("fake-home-envkey-same-url-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -1929,7 +1939,7 @@ describe("final review round 3: discovered key bindings", () => {
     expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
   });
 
-  it("keeps a discovered key bound to its gateway even when its built-in target is skipped", () => {
+  itPosix("keeps a discovered key bound to its gateway even when its built-in target is skipped", () => {
     const homeDir = makeTempDir("fake-home-known-binding-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -1966,7 +1976,7 @@ describe("final review round 3: discovered key bindings", () => {
     ).toBe(true);
   });
 
-  it("rejects NAME=value lines in the built-in Claude key file", () => {
+  itPosix("rejects NAME=value lines in the built-in Claude key file", () => {
     const homeDir = makeTempDir("fake-home-claude-assignment-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -1998,7 +2008,7 @@ describe("final review round 4: bindings survive explicit keys, unbound Codex pr
     };
   }
 
-  it("keeps the local Claude key bound to its gateway when an explicit key serves another one", () => {
+  itPosix("keeps the local Claude key bound to its gateway when an explicit key serves another one", () => {
     const homeDir = makeTempDir("fake-home-explicit-replaces-");
     const bbDir = path.join(homeDir, ".config", "bb");
     fs.mkdirSync(bbDir, { recursive: true, mode: 0o700 });
@@ -2038,7 +2048,7 @@ describe("final review round 4: bindings survive explicit keys, unbound Codex pr
     ).toBe(true);
   });
 
-  it("blocks the Codex key when the active provider has a URL but no env_key, even if OPENAI_BASE_URL matches", () => {
+  itPosix("blocks the Codex key when the active provider has a URL but no env_key, even if OPENAI_BASE_URL matches", () => {
     const homeDir = makeTempDir("fake-home-no-env-key-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -2066,7 +2076,7 @@ describe("final review round 4: bindings survive explicit keys, unbound Codex pr
 });
 
 describe("final review round 5: explicitly selected unbound Codex provider", () => {
-  it("does not register the Codex key when model_provider has neither base_url nor env_key", () => {
+  itPosix("does not register the Codex key when model_provider has neither base_url nor env_key", () => {
     const homeDir = makeTempDir("fake-home-openai-provider-");
     const bbDir = path.join(homeDir, ".config", "bb");
     const codexDir = path.join(homeDir, ".codex");
@@ -2098,7 +2108,7 @@ describe("final review round 5: explicitly selected unbound Codex provider", () 
 });
 
 describe("actionable permission warnings", () => {
-  it("names the directory and the chmod fix for a group-writable ~/.codex", () => {
+  itPosix("names the directory and the chmod fix for a group-writable ~/.codex", () => {
     const homeDir = makeTempDir("fake-home-umask-");
     fs.chmodSync(homeDir, 0o700);
     const codexDir = path.join(homeDir, ".codex");
@@ -2114,7 +2124,7 @@ describe("actionable permission warnings", () => {
     expect(warning).toContain(`chmod go-w '${codexDir}'`);
   });
 
-  it("suggests chmod 600 for a key file with a permissive mode", () => {
+  itPosix("suggests chmod 600 for a key file with a permissive mode", () => {
     const dir = makeTempDir();
     fs.chmodSync(dir, 0o700);
     const file = path.join(dir, "key");
@@ -2129,7 +2139,7 @@ describe("actionable permission warnings", () => {
 });
 
 describe("chmod suggestions survive any path", () => {
-  it("quotes paths with spaces and apostrophes as one shell argument", () => {
+  itPosix("quotes paths with spaces and apostrophes as one shell argument", () => {
     for (const name of ["Pat Smith", "O'Brien", "a'b'c $(x) `y`"]) {
       const dir = makeTempDir();
       fs.chmodSync(dir, 0o700);
@@ -2150,7 +2160,7 @@ describe("chmod suggestions survive any path", () => {
     }
   });
 
-  it("suggests a private directory for a key directly inside a sticky world-writable directory", () => {
+  itPosix("suggests a private directory for a key directly inside a sticky world-writable directory", () => {
     const dir = makeTempDir();
     fs.chmodSync(dir, 0o1777);
     const file = path.join(dir, "key");

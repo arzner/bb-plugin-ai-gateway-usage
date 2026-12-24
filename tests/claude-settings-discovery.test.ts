@@ -10,6 +10,9 @@ import {
   resolveGatewayConfig,
   type PluginSettingsSnapshot,
 } from "../src/config.js";
+import { ON_WINDOWS } from "./helpers/platform.js";
+
+const itPosix = it.skipIf(ON_WINDOWS);
 
 const GW = "https://gateway.example.com";
 const tempDirs: string[] = [];
@@ -87,7 +90,7 @@ const HELPER_READING_KEY_FILE =
   '#!/bin/sh\nset -eu\nexec /usr/bin/tr -d "\\r\\n" < "$HOME/.config/bb/omniroute-claude.key"\n';
 
 describe("Claude Code gateway URL from settings.json", () => {
-  it("uses env.ANTHROPIC_BASE_URL when apiKeyHelper runs a script that reads the key file", () => {
+  itPosix("uses env.ANTHROPIC_BASE_URL when apiKeyHelper runs a script that reads the key file", () => {
     const homeDir = makeHost({
       claudeKey: "sk-claude",
       helperScript: HELPER_READING_KEY_FILE,
@@ -108,7 +111,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     ]);
   });
 
-  it("uses the URL when apiKeyHelper names the key file or an inline key equals it", () => {
+  itPosix("uses the URL when apiKeyHelper names the key file or an inline key equals it", () => {
     const viaCommand = makeHost({
       claudeKey: "sk-claude",
       claudeSettings: {
@@ -125,7 +128,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(discoverLocalOmniRoute({ homeDir: inline }).claudeKeyUrl.baseUrl).toBe(GW);
   });
 
-  it("does not use the URL when Claude Code's key source cannot be verified", () => {
+  itPosix("does not use the URL when Claude Code's key source cannot be verified", () => {
     for (const claudeSettings of [
       { env: { ANTHROPIC_BASE_URL: GW } },
       { apiKeyHelper: "~/.local/libexec/claude-key", env: { ANTHROPIC_BASE_URL: GW } },
@@ -144,7 +147,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     }
   });
 
-  it("keeps the runtime env URL when it matches an unverified settings URL", () => {
+  itPosix("keeps the runtime env URL when it matches an unverified settings URL", () => {
     const homeDir = makeHost({
       runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
       claudeKey: "sk-claude",
@@ -156,7 +159,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     });
   });
 
-  it("taints the Claude URL when settings.json and the runtime env disagree", () => {
+  itPosix("taints the Claude URL when settings.json and the runtime env disagree", () => {
     const homeDir = makeHost({
       runtimeEnv: ["ANTHROPIC_BASE_URL=https://other.example.com"],
       claudeKey: "sk-claude",
@@ -174,7 +177,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
   });
 
-  it("keeps the discovered key off every URL when Claude Code sends another inline key", () => {
+  itPosix("keeps the discovered key off every URL when Claude Code sends another inline key", () => {
     const homeDir = makeHost({
       runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
       claudeKey: "sk-claude",
@@ -188,7 +191,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(resolveGatewayConfig(settings(), { homeDir }).targets).toEqual([]);
   });
 
-  it("fails closed on invalid or unsafe settings.json", () => {
+  itPosix("fails closed on invalid or unsafe settings.json", () => {
     for (const host of [
       { claudeSettings: "{ not json" },
       { claudeSettings: { env: { ANTHROPIC_BASE_URL: 42 } } },
@@ -210,7 +213,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     }
   });
 
-  it("reads settings.json from claudeConfigDir and rejects a relative one", () => {
+  itPosix("reads settings.json from claudeConfigDir and rejects a relative one", () => {
     const homeDir = makeHost({ claudeKey: "sk-claude" });
     const configDir = path.join(homeDir, "claude-config");
     fs.mkdirSync(configDir, { mode: 0o700 });
@@ -229,7 +232,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(relative.warnings.some((w) => w.includes("CLAUDE_CONFIG_DIR"))).toBe(true);
   });
 
-  it("recognizes only exact readers of the key file in apiKeyHelper", () => {
+  itPosix("recognizes only exact readers of the key file in apiKeyHelper", () => {
     const bound = (claudeSettings: unknown, helperScript?: string) =>
       discoverLocalOmniRoute({
         homeDir: makeHost({ claudeKey: "sk-claude", claudeSettings, helperScript }),
@@ -264,7 +267,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     );
   });
 
-  it("does not trust a helper whose environment, output, or mode differs", () => {
+  itPosix("does not trust a helper whose environment, output, or mode differs", () => {
     const env = { ANTHROPIC_BASE_URL: GW };
     const bound = (host: HostOptions) =>
       discoverLocalOmniRoute({ homeDir: makeHost({ claudeKey: "sk-claude", ...host }) }).claudeKeyUrl
@@ -297,7 +300,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(discoverLocalOmniRoute({ homeDir: commented }).claudeKeyUrl.baseUrl).toBeUndefined();
   });
 
-  it("does not trust paths or scripts the shell would read differently", () => {
+  itPosix("does not trust paths or scripts the shell would read differently", () => {
     const env = { ANTHROPIC_BASE_URL: GW };
     const bound = (host: HostOptions, prefix?: string) =>
       discoverLocalOmniRoute({ homeDir: makeHost({ claudeKey: "sk-claude", ...host }, prefix) })
@@ -345,7 +348,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     ).toBe(false);
   });
 
-  it("never gives the settings.json URL to another Claude key", () => {
+  itPosix("never gives the settings.json URL to another Claude key", () => {
     const homeDir = makeHost({
       claudeKey: "sk-claude",
       claudeSettings: { env: { ANTHROPIC_BASE_URL: GW, ANTHROPIC_AUTH_TOKEN: "sk-claude" } },
@@ -377,7 +380,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(extra.warnings.some((w) => w.includes('"claude-2"') && w.includes("no baseUrl"))).toBe(true);
   });
 
-  it("keeps a runtime env URL for an explicit key when no key file exists", () => {
+  itPosix("keeps a runtime env URL for an explicit key when no key file exists", () => {
     const homeDir = makeHost({
       runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
       claudeSettings: { env: { ANTHROPIC_API_KEY: "sk-explicit" } },
@@ -386,7 +389,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(resolved.targets.map((t) => [t.id, t.baseUrl])).toEqual([["omniroute:claude-code", GW]]);
   });
 
-  it("keeps the runtime env URL for other keys when Claude Code sends another inline key", () => {
+  itPosix("keeps the runtime env URL for other keys when Claude Code sends another inline key", () => {
     const homeDir = makeHost({
       runtimeEnv: [`ANTHROPIC_BASE_URL=${GW}`],
       claudeKey: "sk-claude",
@@ -399,7 +402,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(resolved.targets.map((t) => [t.id, t.apiKey])).toEqual([["omniroute:claude-code", "sk-explicit"]]);
   });
 
-  it("takes CLAUDE_CONFIG_DIR as is, never normalized", () => {
+  itPosix("takes CLAUDE_CONFIG_DIR as is, never normalized", () => {
     const homeDir = makeHost({ claudeKey: "sk-claude" });
     const real = path.join(homeDir, "custom");
     fs.mkdirSync(real, { mode: 0o700 });
@@ -416,7 +419,7 @@ describe("Claude Code gateway URL from settings.json", () => {
     expect(discoverLocalOmniRoute({ homeDir, claudeConfigDir: `${real}/` }).claudeKeyUrl.baseUrl).toBe(GW);
   });
 
-  it("reads CLAUDE_CONFIG_DIR from the environment only for the real home", () => {
+  itPosix("reads CLAUDE_CONFIG_DIR from the environment only for the real home", () => {
     const homeDir = makeHost({ claudeKey: "sk-claude" });
     const dir = path.join(homeDir, "env-config");
     fs.mkdirSync(dir, { mode: 0o700 });

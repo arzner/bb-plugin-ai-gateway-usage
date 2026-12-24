@@ -4,6 +4,8 @@ import { z } from "zod";
 import type { GatewayKeyTarget } from "./adapters/types.js";
 import {
   discoverLocalOmniRoute,
+  emptyDiscovery,
+  localFilePermissionsVerifiable,
   normalizeGatewayBaseUrl,
   parseDotenvDetailed,
   parseRawKeyFile,
@@ -247,7 +249,10 @@ function readExtraTargetKeyFile(
   if (!read.ok) {
     return {
       apiKey: null,
-      warning: `Skipped target "${entry.id}": keyFile ${read.reason}`,
+      warning:
+        read.reason === "unsupported_platform"
+          ? `Skipped target "${entry.id}": keyFile is not supported, because file permissions cannot be verified on Windows. Use keySetting instead.`
+          : `Skipped target "${entry.id}": keyFile ${read.reason}`,
     };
   }
   if (entry.keyEnvVar) {
@@ -483,20 +488,7 @@ export function resolveGatewayConfig(
 
   const discovered = settings.autoDiscoverLocalOmniRoute
     ? discoverLocalOmniRoute(discoveryOptions)
-    : {
-        baseUrl: undefined,
-        hostUrlsAmbiguous: false,
-        providerUrls: {
-          codex: { baseUrl: undefined, tainted: false },
-          claude: { baseUrl: undefined, tainted: false },
-          antigravity: { baseUrl: undefined, tainted: false },
-        },
-        claudeKeyUrl: { baseUrl: undefined, tainted: false },
-        codexKey: undefined,
-        claudeKey: undefined,
-        antigravityKey: undefined,
-        warnings: [],
-      };
+    : emptyDiscovery();
   warnings.push(...discovered.warnings);
 
   const explicitBaseUrlRaw = trimNonEmpty(settings.omnirouteBaseUrl);
@@ -702,6 +694,18 @@ export function resolveGatewayConfig(
             warnings.push(
               `Skipped target "${entry.id}": target id is reserved or already configured.`,
             );
+            continue;
+          }
+          // No URL would make a keyFile usable here, so report the refusal
+          // itself instead of a missing base URL.
+          if (
+            entry.keyFile &&
+            !localFilePermissionsVerifiable(discoveryOptions?.platform)
+          ) {
+            const refused = readExtraTargetKeyFile(entry, discoveryOptions);
+            if (refused.warning) {
+              warnings.push(refused.warning);
+            }
             continue;
           }
           const baseUrlResolution = resolveExtraTargetBaseUrl(
