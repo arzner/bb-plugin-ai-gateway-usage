@@ -54,6 +54,19 @@ Never store gateway admin, master, or `manage` tokens on client BB machines.
    - Client hosts only need access to `/v1/*` — keep `/api/*` and `/dashboard/*` inaccessible from client machines.
    - If you enable `QUOTA_SELF_PANEL=true` on OmniRoute, restrict `/v1/me/*` (and `/api/v1/me/*`) on your reverse proxy to `GET` and `HEAD` for non-admin clients so `PATCH /v1/me/quota/{provider}` cannot be invoked from client hosts.
 
+### What each scope shows
+
+All three providers need the same scopes. What the card shows depends on them and on whether the key has its own limit in OmniRoute:
+
+| Key scopes | Key has a daily, weekly, or monthly limit | Key has no such limit |
+| --- | --- | --- |
+| `self:usage` only | `Key 1d` / `Key 7d` / `Key 30d` bars | No key or subscription bars; normally the error `Virtual key only has self:usage. Grant the self:account-quota scope…` |
+| `self:usage` + `self:account-quota` | Subscription windows and the `Key …` bars | Subscription windows |
+
+- **`Key …` bars are not the subscription quota.** They show how much of the key's own limit is used, with dollar amounts when the limit is in USD. Subscription windows (`5h`, `7d`, model families) show the whole upstream account, including usage by other keys.
+- **Codex and Claude Code**: with `QUOTA_SELF_PANEL=true`, `Share 5h` / `Share 7d` and extra model windows can also appear.
+- **Antigravity**: the plugin has no such extra source. Without `self:account-quota` only the key's own limits are visible, and without limits the card shows the error above. With it, Gemini and Claude/GPT windows are listed separately.
+
 ## Configuration
 
 Configure secret virtual keys (`omnirouteCodexKey`, `omnirouteClaudeKey`, `omnirouteAntigravityKey`) in the BB UI under **Settings → Installed plugins → AI Gateway Usage** (or via local `0600` runtime files) so credentials are never passed on CLI arguments or saved in shell history.
