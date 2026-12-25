@@ -1579,7 +1579,9 @@ describe("byte order mark handling", () => {
       invalid: false,
     });
     expect(parseCodexConfigBaseUrlDetailed(doubleRead.content).invalid).toBe(true);
+  });
 
+  it("parseDotenvDetailed strips a BOM", () => {
     expect(parseDotenvDetailed(`${BOM}OMNIROUTE_API_KEY=sk-x\n`)).toEqual({
       ok: true,
       vars: { OMNIROUTE_API_KEY: "sk-x" },
@@ -1808,8 +1810,9 @@ describe("final review round 2: Codex profiles, key files, one origin per key", 
         { homeDir: otherKey },
       ).targets,
     ).toEqual([]);
+  });
 
-    // A profile without a matching table is invalid.
+  it("rejects a Codex profile without a matching table", () => {
     expect(
       parseCodexConfigBaseUrlDetailed(
         ['profile = "missing"', 'model_provider = "omniroute"', ...PROVIDERS].join("\n"),

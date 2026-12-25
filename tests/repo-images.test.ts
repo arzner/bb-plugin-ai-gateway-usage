@@ -452,7 +452,7 @@ describe("the --keep marker", () => {
     expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/does not answer/u);
   });
 
-  itPosix("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
+  it("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
     const m = marker(dir);
     await mkdir(m.dataDir);
     await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");
@@ -474,7 +474,10 @@ describe("the --keep marker", () => {
     expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 
     expect(await publishKeptMarker(file, m, bb, async () => null)).toBeNull();
-    expect(readKeptMarker(file)).toEqual(m);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(m);
+    expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    // Reading a marker back requires mode 0600, which Windows does not have.
+    if (!ON_WINDOWS) expect(readKeptMarker(file)).toEqual(m);
   });
 
   it("a --keep that cannot publish its marker stops bb instead of leaving it running", async () => {

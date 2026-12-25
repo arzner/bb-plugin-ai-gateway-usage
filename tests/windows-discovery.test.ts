@@ -185,6 +185,62 @@ describe("extra targets with a keyFile on Windows", () => {
     expect(resolved.warnings[0]).toContain("keySetting");
     expect(resolved.warnings[0]).not.toContain("chmod");
   });
+
+  it("do not affect a keySetting target next to them", () => {
+    const target = { adapter: "omniroute", providerId: "claude-code", label: "Extra", baseUrl: GW };
+    const resolved = resolveGatewayConfig(
+      settings({
+        autoDiscoverLocalOmniRoute: false,
+        omnirouteClaudeKey: "sk-claude",
+        extraTargetsJson: JSON.stringify([
+          { ...target, id: "from-file", keyFile: path.join(os.tmpdir(), "extra.key") },
+          { ...target, id: "from-setting", keySetting: "omnirouteClaudeKey" },
+        ]),
+      }),
+      WINDOWS,
+    );
+    expect(resolved.targets.map(({ id, baseUrl, apiKey }) => [id, baseUrl, apiKey])).toEqual([
+      ["from-setting", GW, "sk-claude"],
+    ]);
+    expect(resolved.warnings).toHaveLength(1);
+    expect(resolved.warnings[0]).toMatch(/^Skipped target "from-file": .*cannot be verified on Windows/u);
+  });
+});
+
+describe("setting descriptions", () => {
+  async function descriptions(platform: NodeJS.Platform) {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "ai-gateway-usage",
+      settings: { autoDiscoverLocalOmniRoute: false },
+    });
+    await createGatewayUsagePlugin({ discoveryOptions: { platform }, fetchImpl: vi.fn() })(bb);
+    const { autoDiscoverLocalOmniRoute, extraTargetsJson } =
+      harness.inspection.registrations.settingsDescriptors;
+    await harness.lifecycle.dispose();
+    return {
+      discovery: autoDiscoverLocalOmniRoute?.description,
+      extraTargets: extraTargetsJson?.description,
+    };
+  }
+
+  it("offer no local file on Windows", async () => {
+    const { discovery, extraTargets } = await descriptions("win32");
+    expect(discovery).toMatch(/^Not supported on Windows/u);
+    expect(discovery).toContain("omnirouteBaseUrl");
+    expect(extraTargets).toContain("(keySetting)");
+    expect(extraTargets).toContain("(keyFile) are not supported on Windows");
+    expect(extraTargets).toContain("Never embed raw API keys here.");
+    expect(`${discovery} ${extraTargets}`).not.toMatch(/0600|chmod|~\//u);
+  });
+
+  it.each(["linux", "darwin"] as const)("describe the local files on %s", async (platform) => {
+    expect(await descriptions(platform)).toEqual({
+      discovery:
+        "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank.",
+      extraTargets:
+        "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here.",
+    });
+  });
 });
 
 describe("plugin status on Windows", () => {

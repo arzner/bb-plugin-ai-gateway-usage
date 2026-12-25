@@ -154,7 +154,9 @@ export const sourceLabelSettingSchema = z
   .string()
   .max(64, "Source label must be at most 64 characters.");
 
-export function definePluginSettings(bb: BbPluginApi) {
+export function definePluginSettings(bb: BbPluginApi, platform?: NodeJS.Platform) {
+  // Where local files are never read, the descriptions must not offer them.
+  const localFilesUsable = localFilePermissionsVerifiable(platform);
   return bb.settings.define({
     sourceLabel: {
       type: "string",
@@ -167,8 +169,9 @@ export function definePluginSettings(bb: BbPluginApi) {
     autoDiscoverLocalOmniRoute: {
       type: "boolean",
       label: "Auto-discover local OmniRoute files",
-      description:
-        "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank.",
+      description: localFilesUsable
+        ? "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank."
+        : "Not supported on Windows: file permissions cannot be verified there, so no local file is read. Set omnirouteBaseUrl and the virtual keys below instead; turn this off to stop the log message about it.",
       default: true,
     },
     omnirouteBaseUrl: {
@@ -203,8 +206,9 @@ export function definePluginSettings(bb: BbPluginApi) {
     extraTargetsJson: {
       type: "string",
       label: "Additional gateway targets (JSON)",
-      description:
-        "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here.",
+      description: localFilesUsable
+        ? "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here."
+        : "Optional JSON array of additional targets referencing a secret setting (keySetting). Local key files (keyFile) are not supported on Windows. Never embed raw API keys here.",
       experimental_multiline: true,
       default: "[]",
       experimental_schema: extraTargetsJsonStringSchema,

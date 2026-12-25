@@ -28,7 +28,8 @@ export interface GatewayUsagePluginDeps {
 
 export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
-    const settings = definePluginSettings(bb);
+    const platform = deps.discoveryOptions?.platform;
+    const settings = definePluginSettings(bb, platform);
     let currentConfig: ResolvedGatewayConfig = resolveGatewayConfig(
       await settings.get(),
       deps.discoveryOptions,
@@ -41,9 +42,7 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
     };
 
     // Where local files are never read, the status must not suggest them.
-    const localFilesUsable = localFilePermissionsVerifiable(
-      deps.discoveryOptions?.platform,
-    );
+    const localFilesUsable = localFilePermissionsVerifiable(platform);
 
     const reportConfigurationStatus = (config: ResolvedGatewayConfig) => {
       if (config.targets.length > 0) {
