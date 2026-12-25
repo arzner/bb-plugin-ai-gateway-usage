@@ -70,9 +70,12 @@ it outside the command sandbox if it cannot bind. The real-gateway mode
 (`--gateway <url> --keys-file <0600 file>`) is for local runs with dedicated
 test keys only, never CI; see `docs/LIVECHECK.md`.
 
-CI (`.github/workflows/ci.yml`, jobs `check` and `livecheck`) is the gate on
-every pull request; bundled third-party code must be listed in
-`THIRD_PARTY_NOTICES.md` (`npm run build`, then
+CI (`.github/workflows/ci.yml`, jobs `check`, `livecheck` and `windows`) is the
+gate on every pull request; `windows` runs the unit tests and the build on
+Windows (declare POSIX-only tests with `it.skipIf(ON_WINDOWS)`, see
+`tests/helpers/platform.ts`).
+Bundled third-party code must be listed in `THIRD_PARTY_NOTICES.md`
+(`npm run build`, then
 `node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md`).
 
 ## Never touch the bb you work in

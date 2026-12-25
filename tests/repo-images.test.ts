@@ -22,6 +22,9 @@ import { allowListed, checkBase, findPrivate, privateValues, proxyVariables, REF
 import { startDemoGateway } from "../tools/repo-images/demo-gateway.mjs";
 // @ts-expect-error -- plain ESM tool module without type declarations
 import { preflight, startGuardProxy } from "../tools/repo-images/guard-proxy.mjs";
+import { ON_WINDOWS } from "./helpers/platform.js";
+
+const itPosix = it.skipIf(ON_WINDOWS);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -84,19 +87,20 @@ describe("isolation variables", () => {
   });
 
   it("passes only allow-listed variables, and no directory of the real ~/.bb on PATH", () => {
+    const home = path.resolve("/home/someone");
     const env = allowListed(
       {
-        PATH: "/home/someone/.bb/bin:/usr/bin:/home/someone/.bb/plugins/x/bin:/bin",
+        PATH: [path.join(home, ".bb", "bin"), "/usr/bin", path.join(home, ".bb", "plugins", "x", "bin"), "/bin"].join(path.delimiter),
         LANG: "C.UTF-8",
         BB_CLI: "/home/someone/.bb/bin/bb",
         BB_SERVER_URL: "http://127.0.0.1:38886",
         OMNIROUTE_API_KEY: "sk-real",
         HTTP_PROXY: "http://proxy",
-        HOME: "/home/someone",
+        HOME: home,
       },
-      "/home/someone",
+      home,
     );
-    expect(env).toEqual({ PATH: "/usr/bin:/bin", LANG: "C.UTF-8" });
+    expect(env).toEqual({ PATH: ["/usr/bin", "/bin"].join(path.delimiter), LANG: "C.UTF-8" });
   });
 });
 
@@ -372,7 +376,7 @@ describe("the --keep marker", () => {
     expect(keptNonce()).not.toBe(keptNonce());
   });
 
-  it("round-trips owner-only and is refused with another mode or as a symlink", async () => {
+  itPosix("round-trips owner-only and is refused with another mode or as a symlink", async () => {
     const file = path.join(dir, KEPT_MARKER);
     writeKeptMarker(file, marker(dir));
     expect(readKeptMarker(file)).toEqual(marker(dir));
@@ -384,7 +388,7 @@ describe("the --keep marker", () => {
     expect(() => readKeptMarker(link)).toThrow(/not a regular file/u);
   });
 
-  it("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
+  itPosix("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
     const elsewhere = path.join(dir, "elsewhere.json");
     await writeFile(elsewhere, "keep me");
     const file = path.join(dir, KEPT_MARKER);
@@ -470,7 +474,10 @@ describe("the --keep marker", () => {
     expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 
     expect(await publishKeptMarker(file, m, bb, async () => null)).toBeNull();
-    expect(readKeptMarker(file)).toEqual(m);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(m);
+    expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    // Reading a marker back requires mode 0600, which Windows does not have.
+    if (!ON_WINDOWS) expect(readKeptMarker(file)).toEqual(m);
   });
 
   it("a --keep that cannot publish its marker stops bb instead of leaving it running", async () => {

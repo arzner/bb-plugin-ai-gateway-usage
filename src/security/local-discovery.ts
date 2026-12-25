@@ -18,6 +18,8 @@ export interface ReadLocalFileOptions {
   expectedUid?: number;
   /** Maximum readable file size in bytes. Defaults to 64 KiB. */
   maxBytes?: number;
+  /** Platform whose file permission rules apply. Defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
 }
 
 export type LocalFileReadResult =
@@ -30,6 +32,7 @@ export type LocalFileReadResult =
   | {
       ok: false;
       reason:
+        | "unsupported_platform"
         | "missing"
         | "not_absolute"
         | "invalid_path"
@@ -81,6 +84,37 @@ export interface LocalDiscoveryOptions {
    * when `homeDir` is not overridden, otherwise to `<homeDir>/.claude`.
    */
   claudeConfigDir?: string;
+  /** Platform whose file permission rules apply. Defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Whether local files can be read safely at all. Windows protects files with
+ * ACLs; Node reports mode 0666 and UID 0 for ordinary files there, so nothing
+ * shows who else can read or replace a key file.
+ */
+export function localFilePermissionsVerifiable(
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return platform !== "win32";
+}
+
+/** A discovery that found nothing: no key, no URL, nothing ambiguous. */
+export function emptyDiscovery(warnings: string[] = []): DiscoveredOmniRouteConfig {
+  return {
+    baseUrl: undefined,
+    hostUrlsAmbiguous: false,
+    providerUrls: {
+      codex: { baseUrl: undefined, tainted: false },
+      claude: { baseUrl: undefined, tainted: false },
+      antigravity: { baseUrl: undefined, tainted: false },
+    },
+    claudeKeyUrl: { baseUrl: undefined, tainted: false },
+    codexKey: undefined,
+    claudeKey: undefined,
+    antigravityKey: undefined,
+    warnings,
+  };
 }
 
 /**
@@ -385,6 +419,7 @@ function inspectPathSegmentsForSymlinks(
 /**
  * Safely read a local file using `lstat` across every path segment and `O_NOFOLLOW | O_NONBLOCK` + `fstat`
  * to prevent symlink traversal, FIFO blocking, untrusted parent directories, key exposure, and TOCTOU swaps.
+ * On Windows it refuses every path without touching it: permissions cannot be verified there.
  */
 export function readRestrictedLocalFile(
   filePath: string,
@@ -393,6 +428,14 @@ export function readRestrictedLocalFile(
   const requireStrictPermissions = options.requireStrictPermissions ?? true;
   const rejectGroupWorldWritable = options.rejectGroupWorldWritable ?? false;
   const maxBytes = options.maxBytes ?? MAX_LOCAL_FILE_BYTES;
+
+  if (!localFilePermissionsVerifiable(options.platform)) {
+    return {
+      ok: false,
+      reason: "unsupported_platform",
+      message: `Refusing to read ${filePath}: file permissions cannot be verified on Windows.`,
+    };
+  }
 
   if (!path.isAbsolute(filePath)) {
     return {
@@ -1169,6 +1212,7 @@ function resolveClaudeKeyBinding(
   claudeKeyFileIsBare: boolean,
   homeDir: string,
   expectedUid: number | undefined,
+  platform: NodeJS.Platform | undefined,
 ): ClaudeKeyBinding {
   if (claudeKey === undefined) {
     return "unknown";
@@ -1210,6 +1254,7 @@ function resolveClaudeKeyBinding(
     requireStrictPermissions: false,
     rejectGroupWorldWritable: true,
     expectedUid,
+    platform,
   });
   // Claude Code runs the script itself, so it must be executable by its owner.
   return script.ok && (script.mode & 0o100) !== 0 && isKeyFileReaderScript(script.content, homeDir)
@@ -1249,13 +1294,20 @@ const CODEX_KEY_ENV_VAR = "OMNIROUTE_API_KEY";
  *   active provider's `env_key` is `OMNIROUTE_API_KEY`; symlink, UID, and non-group/world-writable checked)
  * - `~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json` (`env.ANTHROPIC_BASE_URL`,
  *   used for the Claude key only when the settings show Claude Code sends that key; same checks)
+ *
+ * On Windows no file is read: the result is empty, with one warning.
  */
 
 export function discoverLocalOmniRoute(
   options: LocalDiscoveryOptions = {},
 ): DiscoveredOmniRouteConfig {
+  const { platform, expectedUid } = options;
+  if (!localFilePermissionsVerifiable(platform)) {
+    return emptyDiscovery([
+      "Local OmniRoute auto-discovery is not supported on Windows, because file permissions cannot be verified there: no local file was read. Set omnirouteBaseUrl and the virtual keys in the plugin settings instead; turn off autoDiscoverLocalOmniRoute to stop this message.",
+    ]);
+  }
   const homeDir = options.homeDir ?? os.homedir();
-  const expectedUid = options.expectedUid;
   const warnings: string[] = [];
 
   let envVars: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -1268,6 +1320,7 @@ export function discoverLocalOmniRoute(
   const runtimeEnv = readRestrictedLocalFile(runtimeEnvPath, {
     requireStrictPermissions: true,
     expectedUid,
+    platform,
   });
   if (runtimeEnv.ok) {
     const parsedEnv = parseDotenvDetailed(runtimeEnv.content);
@@ -1297,6 +1350,7 @@ export function discoverLocalOmniRoute(
   const claudeKeyFile = readRestrictedLocalFile(claudeKeyPath, {
     requireStrictPermissions: true,
     expectedUid,
+    platform,
   });
   if (claudeKeyFile.ok) {
     claudeKey = parseRawKeyFile(claudeKeyFile.content);
@@ -1325,6 +1379,7 @@ export function discoverLocalOmniRoute(
     requireStrictPermissions: false,
     rejectGroupWorldWritable: true,
     expectedUid,
+    platform,
   });
   if (codexConfig.ok) {
     codexToml = parseCodexConfigBaseUrlDetailed(codexConfig.content);
@@ -1350,6 +1405,7 @@ export function discoverLocalOmniRoute(
       requireStrictPermissions: false,
       rejectGroupWorldWritable: true,
       expectedUid,
+      platform,
     });
     if (claudeSettingsFile.ok) {
       claudeSettings = parseClaudeSettings(claudeSettingsFile.content);
@@ -1366,7 +1422,7 @@ export function discoverLocalOmniRoute(
   const claudeBinding: ClaudeKeyBinding =
     claudeSettingsInvalid
       ? "unknown"
-      : resolveClaudeKeyBinding(claudeSettings, claudeKey, claudeKeyFileIsBare, homeDir, expectedUid);
+      : resolveClaudeKeyBinding(claudeSettings, claudeKey, claudeKeyFileIsBare, homeDir, expectedUid, platform);
   if (claudeKey !== undefined && claudeBinding === "other_key") {
     warnings.push(
       "Claude Code settings.json sends a different key than ~/.config/bb/omniroute-claude.key, so the discovered Claude key is not used.",

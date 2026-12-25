@@ -4,7 +4,7 @@ Bring subscription quota windows, shared-pool attribution, and virtual-key spend
 
 - **Native Provider usage integration.** Registers through BB's `provider-usage.v1` contract as one shared source (`AI Gateway`) with native provider tabs and icons for Codex (`codex`), Claude Code (`claude-code`), and Antigravity (`acp-antigravity`).
 - **Upstream windows and pool shares.** Shows `5h`, `7d`, and model-family windows from OmniRoute (`v3.8.55+`), optional shared-pool slices (`Share 5h`, `Share 7d`) when `QUOTA_SELF_PANEL` is on, per-key USD, token, and request budgets, and 7-day spend badges.
-- **Least-privilege credentials.** Uses only key-scoped, read-only self-service virtual keys in BB secret settings or local `0600` files, never gateway admin or master credentials.
+- **Least-privilege credentials.** Uses only key-scoped, read-only self-service virtual keys in BB secret settings or, on Linux and macOS, local `0600` files, never gateway admin or master credentials.
 
 ## How it works
 
@@ -13,7 +13,7 @@ Queries OmniRoute's `GET /v1/me/status` endpoint and optionally enriches Claude 
 ## Requirements
 
 - An OmniRoute gateway (`v3.8.55+`) reachable over HTTPS or HTTP.
-- Virtual API keys with `self:usage` (plus `self:account-quota` for upstream windows), configured in Settings → Installed plugins → AI Gateway Usage or via local `0600` auto-discovery.
+- Virtual API keys with `self:usage` (plus `self:account-quota` for upstream windows), configured in Settings → Installed plugins → AI Gateway Usage or, when the bb server runs on Linux or macOS, via local `0600` auto-discovery.
 
 ## Links
 

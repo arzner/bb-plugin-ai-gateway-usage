@@ -36,6 +36,26 @@ jobs:
       - name: Live check in the SDK's fake host (test gateway)
         run: npm run livecheck
 
+  # Native Windows, where bb runs as an alpha: the unit tests (POSIX-only ones
+  # are skipped, tests/helpers/platform.ts) and a build with the bb CLI.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Install the bb CLI the plugin targets
+        shell: bash
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - run: npm run build
+
   # Installs the plugin from this checkout into a throwaway bb of the version
   # it targets and reads every resource through bb's provider-usage.v1 RPC
   # against the loopback test gateway (docs/LIVECHECK.md). Read-only: it runs
@@ -109,10 +129,11 @@ jobs:
 
   # Tags every new package.json version that reaches main and publishes a
   # GitHub release; the bb marketplace lists the plugin from these vX.Y.Z tags.
-  # Runs only after the checks and the live check of the same commit passed,
-  # and can be re-run: it creates whatever of tag and release is missing.
+  # Runs only after the checks, the Windows job and the live check of the same
+  # commit passed, and can be re-run: it creates whatever of tag and release is
+  # missing.
   release:
-    needs: [check, livecheck]
+    needs: [check, livecheck, windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

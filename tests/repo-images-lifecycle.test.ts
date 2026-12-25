@@ -19,6 +19,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "../tools/kept-bb.mjs";
 // @ts-expect-error -- plain ESM tool module without type declarations
 import { proxyVariables, remoteBrowserVariables } from "../tools/repo-images/checks.mjs";
+import { ON_WINDOWS } from "./helpers/platform.js";
+
+const itPosix = it.skipIf(ON_WINDOWS);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -151,7 +154,7 @@ function runRepoImages(args: string[], env: Record<string, string>) {
 }
 
 describe("repo-images lifecycle", () => {
-  it("on SIGINT during a bb CLI call stops the CLI and its child and deletes its temporary directory", async () => {
+  itPosix("on SIGINT during a bb CLI call stops the CLI and its child and deletes its temporary directory", async () => {
     const { marker, runTmp } = fakeKeptBb();
     const run = runRepoImages(["--marker", marker, "--shots", path.join(dir, "shots"), "--docs", path.join(dir, "docs")], { TMPDIR: runTmp });
     await run.waitFor(() => cliPids() !== null);
@@ -180,7 +183,7 @@ describe("repo-images lifecycle", () => {
     expect(readdirSync(runTmp)).toEqual([]);
   });
 
-  it("refuses a marker whose bb is on a refused port, before it talks to any bb", async () => {
+  itPosix("refuses a marker whose bb is on a refused port, before it talks to any bb", async () => {
     const { runTmp } = fakeKeptBb();
     const work = path.join(dir, "live");
     for (const sub of ["data", "home", "demo"]) mkdirSync(path.join(work, sub), { recursive: true });

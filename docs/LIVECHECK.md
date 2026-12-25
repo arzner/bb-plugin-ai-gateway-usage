@@ -41,4 +41,5 @@ created `0700`. The file is written atomically (new `0600` file, then a
 rename), never through an existing file or symlink.
 For pull requests from this repository, `livecheck-comment` keeps one
 comment with that report up to date; it never checks out or runs the pull
-request's code. The release job needs both `check` and `livecheck`.
+request's code. The release job needs `check`, `livecheck` and `windows`
+(unit tests and build on Windows; there is no live check there).

@@ -11,7 +11,10 @@ import {
   type ResolvedGatewayConfig,
 } from "./src/config.js";
 import { providerUsageV1Contract } from "./src/contract.js";
-import type { LocalDiscoveryOptions } from "./src/security/local-discovery.js";
+import {
+  localFilePermissionsVerifiable,
+  type LocalDiscoveryOptions,
+} from "./src/security/local-discovery.js";
 import { UsageService } from "./src/usage-service.js";
 
 export interface GatewayUsagePluginDeps {
@@ -25,7 +28,8 @@ export interface GatewayUsagePluginDeps {
 
 export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
-    const settings = definePluginSettings(bb);
+    const platform = deps.discoveryOptions?.platform;
+    const settings = definePluginSettings(bb, platform);
     let currentConfig: ResolvedGatewayConfig = resolveGatewayConfig(
       await settings.get(),
       deps.discoveryOptions,
@@ -37,17 +41,20 @@ export function createGatewayUsagePlugin(deps: GatewayUsagePluginDeps = {}) {
       }
     };
 
+    // Where local files are never read, the status must not suggest them.
+    const localFilesUsable = localFilePermissionsVerifiable(platform);
+
     const reportConfigurationStatus = (config: ResolvedGatewayConfig) => {
       if (config.targets.length > 0) {
         return;
       }
       if (config.missingBaseUrl) {
         bb.status.needsConfiguration(
-          "OmniRoute virtual key(s) detected, but omnirouteBaseUrl is not configured or discovered. Run `bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com`.",
+          `OmniRoute virtual key(s) detected, but omnirouteBaseUrl is not configured${localFilesUsable ? " or discovered" : ""}. Run \`bb plugin config ai-gateway-usage set omnirouteBaseUrl https://gateway.example.com\`.`,
         );
       } else {
         bb.status.needsConfiguration(
-          "No AI gateway targets configured. Set omnirouteBaseUrl and at least one virtual key in Settings → Installed plugins → AI Gateway Usage, or enable local 0600 auto-discovery.",
+          `No AI gateway targets configured. Set omnirouteBaseUrl and at least one virtual key in Settings → Installed plugins → AI Gateway Usage${localFilesUsable ? ", or enable local 0600 auto-discovery" : ""}.`,
         );
       }
     };

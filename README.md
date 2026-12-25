@@ -79,6 +79,8 @@ Explicit BB settings always take precedence over auto-discovered values.
 
 ### Zero-Config Local `0600` Discovery
 
+Linux and macOS only; see [bb server on Windows](#bb-server-on-windows).
+
 When `autoDiscoverLocalOmniRoute` is `true`, the plugin inspects the BB server user's home directory without following symlinks on either the file or any parent directory:
 
 - `~/.config/bb/omniroute-runtime.env` (must be owned by the current UID and mode `0600` or `0400`): reads `OMNIROUTE_API_KEY` (`codex`), `GEMINI_API_KEY` (`acp-antigravity`), and gateway URLs from `OMNIROUTE_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
@@ -91,6 +93,15 @@ Each provider uses only its own gateway URL: `OMNIROUTE_BASE_URL` (shared by all
 No directory on the path may be writable by its group or by others unless it has the sticky bit (like `/tmp`). The directory that directly holds a secret file must not be writable by others even with the sticky bit: keep key files in a private directory such as `~/.config/bb` (mode `0700`). Under umask `002` (common with per-user private groups), tools may create `~/.codex` or `~/.config/bb` as `0775`; discovery then refuses to read and logs the exact `chmod go-w …` command to run.
 
 Secret files with any mode other than `0600` or `0400` (such as `0644` or `0700`), group/world-writable or invalid `config.toml` or Claude Code `settings.json`, symlinks, or conflicting per-provider gateway origins fail closed, skip affected auto-discovered keys, and log warnings in `bb plugin logs ai-gateway-usage`.
+
+### bb server on Windows
+
+When the bb server itself runs natively on Windows (an alpha in bb), the plugin reads no local file: Windows protects files with ACLs, and the plugin cannot verify who else can read a key file there.
+
+- Auto-discovery is skipped with one message in `bb plugin logs ai-gateway-usage`. Set `omnirouteBaseUrl` and the virtual keys in the settings; turn off `autoDiscoverLocalOmniRoute` to stop the message.
+- An extra target with a `keyFile` is skipped; use `keySetting` instead.
+
+A Linux or macOS bb server with a Windows machine attached, and bb in WSL2, are not affected.
 
 ## Architecture & Specification
 
@@ -113,7 +124,7 @@ Three levels of checks:
 
 | Level | Command | What it proves | Where |
 |---|---|---|---|
-| Unit tests | `npm test` | parsing, security rules, window mapping | everywhere, CI |
+| Unit tests | `npm test` | parsing, security rules, window mapping | everywhere, CI (Linux and Windows) |
 | Live check, test gateway | `npm run livecheck`, `npm run livecheck:bb` | the built plugin against a loopback test gateway: first in the SDK's fake host, then installed into a throwaway bb and read through bb's own `provider-usage.v1` RPC | locally and in CI |
 | Live check, real gateway | `npm run livecheck:bb -- --gateway <url> --keys-file <file>` | the same against a real OmniRoute | locally, by hand, before releases |
 

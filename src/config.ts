@@ -4,6 +4,8 @@ import { z } from "zod";
 import type { GatewayKeyTarget } from "./adapters/types.js";
 import {
   discoverLocalOmniRoute,
+  emptyDiscovery,
+  localFilePermissionsVerifiable,
   normalizeGatewayBaseUrl,
   parseDotenvDetailed,
   parseRawKeyFile,
@@ -152,7 +154,9 @@ export const sourceLabelSettingSchema = z
   .string()
   .max(64, "Source label must be at most 64 characters.");
 
-export function definePluginSettings(bb: BbPluginApi) {
+export function definePluginSettings(bb: BbPluginApi, platform?: NodeJS.Platform) {
+  // Where local files are never read, the descriptions must not offer them.
+  const localFilesUsable = localFilePermissionsVerifiable(platform);
   return bb.settings.define({
     sourceLabel: {
       type: "string",
@@ -165,8 +169,9 @@ export function definePluginSettings(bb: BbPluginApi) {
     autoDiscoverLocalOmniRoute: {
       type: "boolean",
       label: "Auto-discover local OmniRoute files",
-      description:
-        "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank.",
+      description: localFilesUsable
+        ? "Read 0600 local OmniRoute runtime files (~/.config/bb/omniroute-runtime.env, ~/.config/bb/omniroute-claude.key) and ~/.codex/config.toml base_url when explicit settings are left blank."
+        : "Not supported on Windows: file permissions cannot be verified there, so no local file is read. Set omnirouteBaseUrl and the virtual keys below instead; turn this off to stop the log message about it.",
       default: true,
     },
     omnirouteBaseUrl: {
@@ -201,8 +206,9 @@ export function definePluginSettings(bb: BbPluginApi) {
     extraTargetsJson: {
       type: "string",
       label: "Additional gateway targets (JSON)",
-      description:
-        "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here.",
+      description: localFilesUsable
+        ? "Optional JSON array of additional targets referencing a secret setting (keySetting) or a local 0600 file (keyFile). Never embed raw API keys here."
+        : "Optional JSON array of additional targets referencing a secret setting (keySetting). Local key files (keyFile) are not supported on Windows. Never embed raw API keys here.",
       experimental_multiline: true,
       default: "[]",
       experimental_schema: extraTargetsJsonStringSchema,
@@ -247,7 +253,10 @@ function readExtraTargetKeyFile(
   if (!read.ok) {
     return {
       apiKey: null,
-      warning: `Skipped target "${entry.id}": keyFile ${read.reason}`,
+      warning:
+        read.reason === "unsupported_platform"
+          ? `Skipped target "${entry.id}": keyFile is not supported, because file permissions cannot be verified on Windows. Use keySetting instead.`
+          : `Skipped target "${entry.id}": keyFile ${read.reason}`,
     };
   }
   if (entry.keyEnvVar) {
@@ -483,20 +492,7 @@ export function resolveGatewayConfig(
 
   const discovered = settings.autoDiscoverLocalOmniRoute
     ? discoverLocalOmniRoute(discoveryOptions)
-    : {
-        baseUrl: undefined,
-        hostUrlsAmbiguous: false,
-        providerUrls: {
-          codex: { baseUrl: undefined, tainted: false },
-          claude: { baseUrl: undefined, tainted: false },
-          antigravity: { baseUrl: undefined, tainted: false },
-        },
-        claudeKeyUrl: { baseUrl: undefined, tainted: false },
-        codexKey: undefined,
-        claudeKey: undefined,
-        antigravityKey: undefined,
-        warnings: [],
-      };
+    : emptyDiscovery();
   warnings.push(...discovered.warnings);
 
   const explicitBaseUrlRaw = trimNonEmpty(settings.omnirouteBaseUrl);
@@ -702,6 +698,18 @@ export function resolveGatewayConfig(
             warnings.push(
               `Skipped target "${entry.id}": target id is reserved or already configured.`,
             );
+            continue;
+          }
+          // No URL would make a keyFile usable here, so report the refusal
+          // itself instead of a missing base URL.
+          if (
+            entry.keyFile &&
+            !localFilePermissionsVerifiable(discoveryOptions?.platform)
+          ) {
+            const refused = readExtraTargetKeyFile(entry, discoveryOptions);
+            if (refused.warning) {
+              warnings.push(refused.warning);
+            }
             continue;
           }
           const baseUrlResolution = resolveExtraTargetBaseUrl(
