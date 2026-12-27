@@ -2,11 +2,12 @@
 
 Each release notes the BB version it was verified against.
 
-## Unreleased
+## 0.1.3 (bb 0.52.0)
 
 - README: a table of what the Provider usage card shows for each combination of key scopes and key limits, and how Antigravity differs.
 - bb server on native Windows: local key discovery is skipped with one clear message instead of misleading permission warnings and `chmod` hints, keys without a URL report the missing `omnirouteBaseUrl`, a `keyFile` target is refused with its real reason (file permissions cannot be verified on Windows; use `keySetting`), and the status and setting descriptions there no longer offer local files. Linux and macOS are unchanged. CI runs the unit tests and the build on Windows (`windows` job), and releases wait for it (#21).
 - Repository on the same standard as the other bb plugins of this owner: `THIRD_PARTY_NOTICES.md` for the bundled `zod`, with a CI check (`scripts/bundle-inventory.mjs`, which attributes code to the package after the last path segment that is exactly `node_modules`; regression tests in `tests/bundle-inventory.test.ts`) that every bundled package is listed; the live check docs in `docs/LIVECHECK.md`; CI runs the throwaway-bb live check as its own `livecheck` job (`npm run livecheck:bb -- --out <dir>` writes `report.md`), keeps a pull request comment with its report, and releases only after `check` and `livecheck` passed.
+- Release evidence: the runtime changes affect only a bb server on native Windows. Verified with unit tests (266), `npm run livecheck`, `npm run livecheck:bb` against the test gateway, `bb plugin publish --check`, and the unit tests and build on Windows in CI. The real-gateway check was not run, as no dedicated test keys exist, and the plugin was not run inside a live bb server on Windows.
 
 ## 0.1.2 (bb 0.52.0)
 
